@@ -476,13 +476,10 @@ fn filter_line_reachability_deduplicates_identical_fortios_zone_policies_across_
         }
         m.security_mut().network_object_groups.insert(
             "CORP_SUBNETS".to_string(),
-            Arc::new(NetworkObjectGroup {
-                name: "CORP_SUBNETS".to_string(),
-                prefixes: vec![v4_pfx(corp_cidr)],
-                ipv6_prefixes: Vec::new(),
-                fqdns: Vec::new(),
-                nested_groups: Vec::new(),
-            }),
+            Arc::new(
+                NetworkObjectGroup::new("CORP_SUBNETS".to_string())
+                    .with_prefixes(vec![v4_pfx(corp_cidr)]),
+            ),
         );
         m.security_mut().zone_policies.clone_from(&shared_rules);
         NeutralDeviceConfig::from_model(m)
@@ -604,11 +601,10 @@ fn filter_questions_hydrate_fqdn_resolutions_and_guard_direct_witness_on_dscp() 
     let sec = cfg.security_mut();
     sec.network_object_groups.insert(
         "API_HOSTS".to_string(),
-        Arc::new(NetworkObjectGroup {
-            name: "API_HOSTS".to_string(),
-            fqdns: vec!["api.example.com".to_string()],
-            ..Default::default()
-        }),
+        Arc::new(
+            NetworkObjectGroup::new("API_HOSTS".to_string())
+                .with_fqdns(vec!["api.example.com".to_string()]),
+        ),
     );
     let mut line = AclLine::new(AclAction::Permit);
     line.dst_object_group = Some("API_HOSTS".to_string());

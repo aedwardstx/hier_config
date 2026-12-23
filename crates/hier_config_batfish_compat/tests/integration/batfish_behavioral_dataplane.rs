@@ -115,7 +115,7 @@ fn add_trunk(cfg: &mut NeutralConfig, name: &str, vlan: u16) {
 }
 
 fn add_static(cfg: &mut NeutralConfig, prefix: &str, next_hop: StaticRouteNextHop) {
-    cfg.routing.static_routes.push(StaticRoute {
+    cfg.routing_mut().static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: pfx(prefix),
         next_hop,
@@ -327,7 +327,7 @@ fn bgp_router(
     let mut bgp = BgpProcess::new(asn);
     bgp.router_id = Some(ip4_v4(router_id));
     configure_bgp(&mut bgp);
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
     cfg
 }
 
@@ -627,9 +627,9 @@ fn build_ebgp_linear_network(
         n.ebgp_multihop = ebgp_multihop;
     });
     if peer_is_node3 {
-        n3.routing.bgp_processes.push(bgp_listener);
+        n3.routing_mut().bgp_processes.push(bgp_listener);
     } else {
-        n2.routing.bgp_processes.push(bgp_listener);
+        n2.routing_mut().bgp_processes.push(bgp_listener);
     }
     ios_snap([n1, n2, n3])
 }
@@ -1268,11 +1268,11 @@ fn test_17_track_interface_route_reachability_and_sla_override() {
         ),
     ];
     for (id, dst, kind, _) in &cases {
-        r1.routing
+        r1.routing_mut()
             .track_objects
             .insert(*id, TrackObject::new(*id, kind.clone()));
         add_static_discard(&mut r1, dst);
-        let route = r1.routing.static_routes.last_mut().expect("added");
+        let route = r1.routing_mut().static_routes.last_mut().expect("added");
         route.admin_distance = Some(1);
         route.track_id = Some(*id);
     }
@@ -1565,7 +1565,7 @@ fn test_22_evpn_type5_arista_vrf_export_and_import() {
     bgp_vrf1.vrf = "vrf1".into();
     bgp_vrf1.router_id = Some(ip4_v4("12.12.12.2"));
     bgp_vrf1.redistribute_connected = true;
-    leaf.routing.bgp_processes.push(bgp_vrf1);
+    leaf.routing_mut().bgp_processes.push(bgp_vrf1);
 
     let dp = converge(&snap_of(Platform::AristaEos, [leaf]));
     no_rib(&dp, "evpn-type5-arista", "12.12.12.0/24");
@@ -1615,7 +1615,7 @@ fn build_evpn_nxos_two_vtep_snapshot() -> NetworkSnapshot {
             bgp_t.vrf = "tenant".into();
             bgp_t.router_id = Some(ip4_v4(rid));
             bgp_t.redistribute_connected = true;
-            r.routing.bgp_processes.push(bgp_t);
+            r.routing_mut().bgp_processes.push(bgp_t);
             r
         };
 

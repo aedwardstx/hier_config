@@ -183,7 +183,7 @@ fn test_vxlan_9190_underlay_ipv6_70_byte_overhead_and_mtu_check() {
     let make_v6_leaf = |name, lo, eth, remote_lo, nh| {
         let mut cfg = model_with_ifaces(name, &[("Loopback0", lo), ("Ethernet1", eth)]);
         cfg.interfaces.get_mut("Ethernet1").expect("eth1").mtu = Some(1560);
-        cfg.routing.static_routes.push(static_ip_addr(
+        cfg.routing_mut().static_routes.push(static_ip_addr(
             DEFAULT_VRF,
             remote_lo,
             IpAddr::V6(v6_addr(nh)),

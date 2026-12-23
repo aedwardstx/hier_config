@@ -8,6 +8,7 @@
 //! closed by default under [`RenderMode::Strict`].
 
 #![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::assert_is_empty))]
 
 #[macro_use]
 mod macros;

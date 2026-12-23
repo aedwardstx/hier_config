@@ -207,7 +207,7 @@ pub struct QuestionRequest {
 pub struct QuestionResponse {
     /// Question slug executed.
     pub question: String,
-    /// Tabular [`AnswerTable`] serialized to JSON.
+    /// Tabular `AnswerTable` serialized to JSON.
     pub table: serde_json::Value,
     /// Row count convenience field.
     pub row_count: usize,

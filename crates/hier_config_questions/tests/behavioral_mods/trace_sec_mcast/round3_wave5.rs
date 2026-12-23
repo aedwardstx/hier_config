@@ -66,7 +66,7 @@ fn b90_round3_firewall_index_and_groups() {
     let mut r_neg = ZonePolicyRule::new("neg-svc-rule", AclAction::Permit)
         .with_src_zone("trust")
         .with_dst_zone("untrust");
-    r_neg.src_prefixes = vec!["10.99.0.0/16".parse().expect("pfx")];
+    r_neg.extras_mut().src_prefixes = vec!["10.99.0.0/16".parse().expect("pfx")];
     r_neg.negate_src_addresses = true;
     r_neg.applications = str_set(&["AG-PARENT"]);
     r_neg.negate_services = true;
@@ -1244,7 +1244,8 @@ fn b90_wave5_firewall_simd_zone_index_l7_and_multicast_failure_mask() {
         let mut r = ZonePolicyRule::new(format!("simd-{i}"), AclAction::Deny);
         r.src_zones.insert("TRUST");
         r.dst_zones.insert("UNTRUST");
-        r.src_prefixes
+        r.extras_mut()
+            .src_prefixes
             .push(format!("10.99.{i}.0/24").parse().expect("v4"));
         fw.security_mut().zone_policies.push(Arc::new(r));
     }
@@ -1252,8 +1253,12 @@ fn b90_wave5_firewall_simd_zone_index_l7_and_multicast_failure_mask() {
     let mut non_simd_rule = ZonePolicyRule::new("non-simd-deny", AclAction::Deny);
     non_simd_rule.src_zones.insert("TRUST");
     non_simd_rule.dst_zones.insert("UNTRUST");
-    non_simd_rule.ip_protocols.push(IpProtocol::Icmp);
     non_simd_rule
+        .extras_mut()
+        .ip_protocols
+        .push(IpProtocol::Icmp);
+    non_simd_rule
+        .extras_mut()
         .src_prefixes
         .push("10.88.0.0/16".parse().expect("v4"));
     fw.security_mut()
@@ -1263,7 +1268,7 @@ fn b90_wave5_firewall_simd_zone_index_l7_and_multicast_failure_mask() {
     let mut l7_rule = ZonePolicyRule::new("l7-app-permit", AclAction::Permit);
     l7_rule.src_zones.insert("TRUST");
     l7_rule.dst_zones.insert("UNTRUST");
-    l7_rule.dst_ports.push(PortRange::single(8080));
+    l7_rule.extras_mut().dst_ports.push(PortRange::single(8080));
     l7_rule.applications.insert("custom-l7-app");
     l7_rule.stateful = true;
     fw.security_mut().zone_policies.push(Arc::new(l7_rule));
@@ -1271,8 +1276,8 @@ fn b90_wave5_firewall_simd_zone_index_l7_and_multicast_failure_mask() {
     let mut wf_rule = ZonePolicyRule::new("wf-permit-unless-blocked", AclAction::Permit);
     wf_rule.src_zones.insert("TRUST");
     wf_rule.dst_zones.insert("UNTRUST");
-    wf_rule.dst_ports.push(PortRange::single(443));
-    wf_rule.webfilter_profile = Some("WF_BLOCK".into());
+    wf_rule.extras_mut().dst_ports.push(PortRange::single(443));
+    wf_rule.extras_mut().webfilter_profile = Some("WF_BLOCK".into());
     wf_rule.stateful = true;
     fw.security_mut().zone_policies.push(Arc::new(wf_rule));
 

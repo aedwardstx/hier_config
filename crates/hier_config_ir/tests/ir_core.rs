@@ -3141,3 +3141,37 @@ fn pbr_rich_ir_serde_closure_structure_graph_and_merge() {
     assert_eq!(cfg.merge(&NeutralConfig::default()), cfg);
     assert_eq!(NeutralConfig::default().merge(&cfg), cfg);
 }
+
+#[test]
+fn network_object_group_plural_builders_match_wire_form() {
+    use hier_config_ir::NetworkObjectGroup;
+
+    let built = NetworkObjectGroup::new("MIXED")
+        .with_prefixes([v4("10.0.0.0/16"), v4("10.1.0.0/16")])
+        .with_ipv6_prefixes([v6("2001:db8::/32")])
+        .with_fqdns(["api.example.com"])
+        .with_nested_groups(["CHILD"]);
+    let wire: NetworkObjectGroup = serde_json::from_value(serde_json::json!({
+        "name": "MIXED",
+        "prefixes": ["10.0.0.0/16", "10.1.0.0/16"],
+        "ipv6_prefixes": ["2001:db8::/32"],
+        "fqdns": ["api.example.com"],
+        "nested_groups": ["CHILD"],
+    }))
+    .expect("wire form");
+    assert_eq!(built, wire);
+
+    let empty = NetworkObjectGroup::new("ONE")
+        .with_prefixes([v4("192.0.2.0/24")])
+        .with_ipv6_prefixes(Vec::new())
+        .with_fqdns(Vec::<&str>::new())
+        .with_nested_groups(Vec::<String>::new());
+    assert!(
+        empty.extra.is_none(),
+        "empty inputs must not allocate overflow"
+    );
+    assert_eq!(
+        empty,
+        NetworkObjectGroup::new("ONE").with_prefix(v4("192.0.2.0/24"))
+    );
+}

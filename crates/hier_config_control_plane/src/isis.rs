@@ -1714,7 +1714,7 @@ mod tests {
             iface.protocols_mut().isis = Some(icfg);
             cfg.interfaces.insert(if_name.to_owned(), iface);
         }
-        cfg.routing.isis_processes.push(proc);
+        cfg.routing_mut().isis_processes.push(proc);
         cfg
     }
 

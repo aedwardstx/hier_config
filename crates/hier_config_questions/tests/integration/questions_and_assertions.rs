@@ -809,8 +809,8 @@ fn edges_layer2_summary_mode_returns_compact_broadcast_domains() {
         let mut g2 = NeutralInterface::new("GigabitEthernet0/2");
         g2.l2_mut().mode = Some(SwitchportMode::Access);
         g2.l2_mut().access_vlan = Some(access_vlan);
-        sw.interfaces.insert(g1.name.clone(), g1);
-        sw.interfaces.insert(g2.name.clone(), g2);
+        sw.interfaces.insert(g1.name.to_string(), g1);
+        sw.interfaces.insert(g2.name.to_string(), g2);
         sw
     };
     let mut l1 = Layer1Topology::new();
@@ -879,8 +879,8 @@ fn reachability_and_differential_questions_dispatch_multi_start_and_dst_prefix_t
         .l3_mut()
         .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(10, 12, 0, 1), 30).expect("v4"));
-    r1.interfaces.insert(r1_g0.name.clone(), r1_g0);
-    r1.interfaces.insert(r1_g1.name.clone(), r1_g1);
+    r1.interfaces.insert(r1_g0.name.to_string(), r1_g0);
+    r1.interfaces.insert(r1_g1.name.to_string(), r1_g1);
     r1.routing_mut().static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 2, 0, 0), 24).expect("v4")),
@@ -908,8 +908,8 @@ fn reachability_and_differential_questions_dispatch_multi_start_and_dst_prefix_t
         .l3_mut()
         .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(10, 2, 0, 1), 24).expect("v4"));
-    r2.interfaces.insert(r2_g0.name.clone(), r2_g0);
-    r2.interfaces.insert(r2_g1.name.clone(), r2_g1);
+    r2.interfaces.insert(r2_g0.name.to_string(), r2_g0);
+    r2.interfaces.insert(r2_g1.name.to_string(), r2_g1);
 
     let base_snap = snap_from_models([("r1", r1), ("r2", r2)]);
     let base_dp = Dataplane::from_snapshot(&base_snap);
@@ -1009,8 +1009,8 @@ fn heavy_2000_line_acl_reachability_stays_bounded_in_latency_and_memory() {
     g1.l3_mut()
         .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(172, 30, 16, 1), 24).expect("v4"));
-    r1.interfaces.insert(g0.name.clone(), g0);
-    r1.interfaces.insert(g1.name.clone(), g1);
+    r1.interfaces.insert(g0.name.to_string(), g0);
+    r1.interfaces.insert(g1.name.to_string(), g1);
 
     // Build a 2,000-line ACL with distinct (proto, src_prefix, dst_port) entries plus a TCP/443 permit.
     let mut lines = Vec::with_capacity(2_000);

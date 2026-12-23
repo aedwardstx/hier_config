@@ -22,7 +22,7 @@ env:
   # Lint toolchain, pinned deliberately. Gating fmt/clippy/doc on a floating
   # `stable` would let a newly-added upstream lint turn CI red without a change
   # on our side, so this is bumped as an explicit, reviewable commit.
-  LINT_TOOLCHAIN: 1.98.1
+  LINT_TOOLCHAIN: 1.100.1
   PYTHON_DEFAULT: "3.12"
 
 jobs:
@@ -35,10 +35,8 @@ jobs:
     # something we never promised. `--all-features` and `--workspace` still
     # cover every line a consumer can compile.
     #
-    # MSRV currently equals the pinned stable toolchain, which makes this job
-    # look redundant today. It is not: it is the mechanism that keeps
-    # `rust-version` honest, and it regains distinct coverage the moment stable
-    # moves ahead of the declared floor.
+    # The pinned lint toolchain runs ahead of the MSRV, so this job is the only
+    # one that proves the declared `rust-version` floor still builds.
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6

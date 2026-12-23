@@ -1,3 +1,4 @@
+#![allow(clippy::assert_is_empty)]
 use hier_config_core::models::IdempotentCommandsRule;
 use hier_config_core::{Driver, MatchRule, Platform, parse_tree};
 

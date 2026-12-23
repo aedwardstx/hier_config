@@ -117,7 +117,7 @@ pub enum RenderMode {
     AuditDropResidual,
 }
 
-/// Result of rendering a [`NeutralDeviceConfig`] into a target platform [`Tree`].
+/// Result of rendering a `NeutralDeviceConfig` into a target platform [`Tree`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderOutput {
     /// Rendered vendor configuration tree for the target platform.
@@ -127,7 +127,7 @@ pub struct RenderOutput {
     pub dropped_residual: Option<Tree>,
 }
 
-/// Errors returned while lowering a vendor [`Tree`] into [`NeutralDeviceConfig`].
+/// Errors returned while lowering a vendor [`Tree`] into `NeutralDeviceConfig`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LowerError {
     /// No [`PlatformCodec`] is registered for the tree's platform.
@@ -172,7 +172,7 @@ impl std::error::Error for LowerError {
     }
 }
 
-/// Errors returned while rendering a [`NeutralDeviceConfig`] to a target [`Platform`].
+/// Errors returned while rendering a `NeutralDeviceConfig` to a target [`Platform`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderError {
     /// No [`PlatformCodec`] is registered for the requested target platform.

@@ -62,7 +62,7 @@ pub struct MulticastStats {
     pub bier_bift_entries: usize,
 }
 
-/// Complete converged multicast dataplane attached to [`crate::Dataplane`].
+/// Complete converged multicast dataplane attached to `crate::Dataplane`.
 #[derive(Debug, Clone, Default)]
 pub struct MulticastDataplane {
     /// Converged `SAFI 2` (`MBGP`) per-device routes.

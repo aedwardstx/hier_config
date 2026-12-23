@@ -1970,12 +1970,12 @@ mod tests {
                     let mut proc = EigrpProcess::new(100);
                     proc.networks
                         .push(hier_config_ir::EigrpNetwork { prefix: net10 });
-                    cfg.routing.eigrp_processes.push(proc);
+                    cfg.routing_mut().eigrp_processes.push(proc);
                 }
                 if enable_rip {
                     let mut proc = RipProcess::new();
                     proc.networks.push(net10);
-                    cfg.routing.rip_processes.push(proc);
+                    cfg.routing_mut().rip_processes.push(proc);
                 }
                 snap.with_device(
                     name,

@@ -944,8 +944,8 @@ fn audit_taxonomy_and_operator_assertions_behavioral() {
     let mut allow_https = ZonePolicyRule::new("ALLOW_HTTPS", AclAction::Permit)
         .with_src_zone("TRUST")
         .with_dst_zone("DMZ");
-    allow_https.ip_protocols = vec![IpProtocol::Tcp];
-    allow_https.dst_ports = vec![PortRange::single(443), PortRange::single(8443)];
+    allow_https.extras_mut().ip_protocols = vec![IpProtocol::Tcp];
+    allow_https.extras_mut().dst_ports = vec![PortRange::single(443), PortRange::single(8443)];
     allow_https.stateful = true;
     let deny_rest = ZonePolicyRule::new("DENY_ALL", AclAction::Deny)
         .with_src_zone("TRUST")

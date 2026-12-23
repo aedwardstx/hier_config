@@ -438,31 +438,23 @@ def parse_ir_sources(src_dir: Path = IR_SRC_DIR) -> IrCatalog:
             _parse_bgp_peer_macro(text, catalog)
 
         # Parse pub type aliases (e.g. pub type AclLine = AclEntry<Ipv4Prefix>;)
-        for alias_m in re.finditer(
-            r"^\s*pub type (\w+)\s*=\s*([^;]+);",
-            text,
-            flags=re.MULTILINE,
-        ):
-            catalog.type_aliases[alias_m.group(1)] = " ".join(
-                alias_m.group(2).split(),
-            )
+        alias_pat = r"^\s*pub type (\w+)\s*=\s*([^;]+);"
+        for alias_m in re.finditer(alias_pat, text, flags=re.MULTILINE):
+            catalog.type_aliases[alias_m.group(1)] = " ".join(alias_m.group(2).split())
 
         # Parse pub struct & pub enum declarations (plus private `<Name>Wire` serde helpers).
         decl_pat = re.compile(
             r"((?:^\s*(?:///[^\n]*|#\[[^\]]*\])\n)*)"
-            r"^\s*(?:pub\s+)?(struct|enum) (\w+)(?:<([^>]+)>)?\s*\{",
+            r"^\s*(pub\s+)?(struct|enum) (\w+)(?:<([^>]+)>)?\s*\{",
             flags=re.MULTILINE,
         )
         for m in decl_pat.finditer(text):
-            attrs, kind, name, generics = m.groups()
-            is_pub = bool(re.search(r"^\s*pub\s+", m.group(0), flags=re.MULTILINE))
-            if not is_pub:
-                if kind == "struct" and name.endswith("Wire") and "Deserialize" in attrs:
-                    name = name[: -len("Wire")]
-                else:
-                    continue
-            elif "Deserialize" not in attrs and name != "NeutralConfig":
+            attrs, vis, kind, name, generics = m.groups()
+            if not vis and not (kind == "struct" and name.endswith("Wire")):
                 continue
+            if "Deserialize" not in attrs and (not vis or name != "NeutralConfig"):
+                continue
+            name = name if vis else name.removesuffix("Wire")
             body_start = m.end()
             body_end = _find_matching_brace(text, body_start - 1)
             body = text[body_start:body_end]

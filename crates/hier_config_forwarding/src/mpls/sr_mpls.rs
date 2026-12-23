@@ -1036,7 +1036,7 @@ pub(crate) fn test_sr_router(
     let mut proc = IsisProcess::new("CORE");
     proc.sr_mpls_enabled = true;
     proc.srgb = Some(LabelBlock::new(srgb.0, srgb.1));
-    cfg.routing.isis_processes.push(proc);
+    cfg.routing_mut().isis_processes.push(proc);
 
     let mut lo = NeutralInterface::new("Loopback0");
     lo.l3_mut()
@@ -1128,7 +1128,7 @@ mod tests {
             let mut ospf = OspfProcess::new("1");
             ospf.sr_mpls_enabled = true;
             ospf.srgb = Some(LabelBlock::new(16000, 23999));
-            cfg.routing.ospf_processes.push(ospf);
+            cfg.routing_mut().ospf_processes.push(ospf);
             *cfg.mpls_mut() = MplsConfig {
                 srgb: Some(LabelBlock::new(16000, 23999)),
                 ..MplsConfig::default()

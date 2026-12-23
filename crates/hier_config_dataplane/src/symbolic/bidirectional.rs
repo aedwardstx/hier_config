@@ -11,7 +11,7 @@ use super::{
     resolve_firewall_ha_group,
 };
 
-/// Result of comparing symbolic reachability across a reference and a candidate [`Dataplane`].
+/// Result of comparing symbolic reachability across a reference and a candidate `Dataplane`.
 /// Identifies the stateful session synchronization domain of a firewall device.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FirewallHaKey {

@@ -2,6 +2,7 @@
 //! symmetry, and residual-bundle auditors for `hier_config`.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::assert_is_empty))]
 
 pub mod crypto_posture;
 pub mod residual_bundle;

@@ -133,19 +133,16 @@ fn b90_trace_extensions_full_matrix() {
     );
     l7_cfg.security_mut().network_object_groups.insert(
         "FQDN-GRP",
-        Arc::new(NetworkObjectGroup {
-            name: "FQDN-GRP".into(),
-            prefixes: vec![],
-            ipv6_prefixes: vec![],
-            nested_groups: vec![],
-            fqdns: vec!["api.example.com".into(), "resolved.example.com".into()],
-        }),
+        Arc::new(
+            NetworkObjectGroup::new("FQDN-GRP")
+                .with_fqdns(vec!["api.example.com", "resolved.example.com"]),
+        ),
     );
     let mut rule = ZonePolicyRule::new("l7-rule", AclAction::Permit);
     rule.applications = str_set(&["WEB-APPS", "CUSTOM-SVC", "tcp-8080", "ssh", "zoom-meetings"]);
-    rule.internet_services = str_set(&["Microsoft-Office365", "AWS-S3"]);
+    rule.extras_mut().internet_services = str_set(&["Microsoft-Office365", "AWS-S3"]);
     rule.src_object_groups = str_set(&["FQDN-GRP", "*.unres.example.org"]);
-    rule.webfilter_profile = Some("strict-web".into());
+    rule.extras_mut().webfilter_profile = Some("strict-web".into());
 
     let mut resolutions = RuntimeResolutions::new();
     resolutions.insert_fqdn(
@@ -993,23 +990,21 @@ fn b90_acl_object_groups_interface_and_ipv6_full_matrix() {
     );
     cfg.security_mut().network_object_groups.insert(
         "NET-CHILD",
-        Arc::new(NetworkObjectGroup {
-            name: "NET-CHILD".into(),
-            prefixes: vec!["10.10.0.0/16".parse::<Ipv4Prefix>().expect("v4")],
-            ipv6_prefixes: vec!["2001:db8:10::/48".parse::<Ipv6Prefix>().expect("v6")],
-            nested_groups: vec!["NET-PARENT".into()], // intentional cycle
-            fqdns: vec![],
-        }),
+        Arc::new(
+            NetworkObjectGroup::new("NET-CHILD")
+                .with_prefixes(vec!["10.10.0.0/16".parse::<Ipv4Prefix>().expect("v4")])
+                .with_ipv6_prefixes(vec!["2001:db8:10::/48".parse::<Ipv6Prefix>().expect("v6")])
+                .with_nested_groups(vec!["NET-PARENT"]),
+        ),
     );
     cfg.security_mut().network_object_groups.insert(
         "NET-PARENT",
-        Arc::new(NetworkObjectGroup {
-            name: "NET-PARENT".into(),
-            prefixes: vec!["10.20.0.0/16".parse::<Ipv4Prefix>().expect("v4")],
-            ipv6_prefixes: vec!["2001:db8:20::/48".parse::<Ipv6Prefix>().expect("v6")],
-            nested_groups: vec!["NET-CHILD".into()],
-            fqdns: vec![],
-        }),
+        Arc::new(
+            NetworkObjectGroup::new("NET-PARENT")
+                .with_prefixes(vec!["10.20.0.0/16".parse::<Ipv4Prefix>().expect("v4")])
+                .with_ipv6_prefixes(vec!["2001:db8:20::/48".parse::<Ipv6Prefix>().expect("v6")])
+                .with_nested_groups(vec!["NET-CHILD"]),
+        ),
     );
     cfg.security_mut().service_object_groups.insert(
         "SVC-CHILD",
@@ -1332,23 +1327,11 @@ fn b90_firewall_l7_webfilter_ha_cbac_and_shadowing() {
     );
     fw.security_mut().network_object_groups.insert(
         "UNRES-FQDN",
-        Arc::new(NetworkObjectGroup {
-            name: "UNRES-FQDN".into(),
-            prefixes: vec![],
-            ipv6_prefixes: vec![],
-            nested_groups: vec![],
-            fqdns: vec!["dynamic.saas.example".into()],
-        }),
+        Arc::new(NetworkObjectGroup::new("UNRES-FQDN").with_fqdns(vec!["dynamic.saas.example"])),
     );
     fw.security_mut().network_object_groups.insert(
         "RES-FQDN",
-        Arc::new(NetworkObjectGroup {
-            name: "RES-FQDN".into(),
-            prefixes: vec![],
-            ipv6_prefixes: vec![],
-            nested_groups: vec![],
-            fqdns: vec!["good.example.com".into()],
-        }),
+        Arc::new(NetworkObjectGroup::new("RES-FQDN").with_fqdns(vec!["good.example.com"])),
     );
 
     let mut r_web = ZonePolicyRule::new("web-filtered", AclAction::Permit)
@@ -1372,14 +1355,14 @@ fn b90_firewall_l7_webfilter_ha_cbac_and_shadowing() {
         .with_dst_zone("untrust")
         .with_ip_protocol(IpProtocol::Tcp)
         .with_dst_port(PortRange::single(9000));
-    r_l7_deny.internet_services = str_set(&["Unknown-SaaS-App"]);
+    r_l7_deny.extras_mut().internet_services = str_set(&["Unknown-SaaS-App"]);
 
     let mut r_neg = ZonePolicyRule::new("negated-src-allow", AclAction::Permit)
         .with_src_zone("trust")
         .with_dst_zone("untrust")
         .with_ip_protocol(IpProtocol::Tcp)
         .with_dst_port(PortRange::single(80));
-    r_neg.src_prefixes = vec!["10.1.0.99/32".parse().expect("pfx")];
+    r_neg.extras_mut().src_prefixes = vec!["10.1.0.99/32".parse().expect("pfx")];
     r_neg.negate_src_addresses = true;
 
     let r_shadowed = ZonePolicyRule::new("shadowed-http", AclAction::Permit)
@@ -1651,13 +1634,12 @@ fn b90_nat_pbr_reversible_routemap_object_groups_and_symbolic() {
     // Object groups with IPv4, IPv6, FQDN, and !negated complement tests
     cfg.security_mut().network_object_groups.insert(
         "CORP-NET",
-        Arc::new(NetworkObjectGroup {
-            name: "CORP-NET".into(),
-            prefixes: vec!["10.1.0.0/24".parse().expect("v4")],
-            ipv6_prefixes: vec!["2001:db8:1::/64".parse().expect("v6")],
-            fqdns: vec!["host.corp.local".into()],
-            nested_groups: vec![],
-        }),
+        Arc::new(
+            NetworkObjectGroup::new("CORP-NET")
+                .with_prefixes(vec!["10.1.0.0/24".parse().expect("v4")])
+                .with_ipv6_prefixes(vec!["2001:db8:1::/64".parse().expect("v6")])
+                .with_fqdns(vec!["host.corp.local"]),
+        ),
     );
     cfg.security_mut().service_object_groups.insert(
         "WEB-SVC",

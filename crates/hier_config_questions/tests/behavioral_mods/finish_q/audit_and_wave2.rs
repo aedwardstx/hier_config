@@ -383,8 +383,8 @@ fn b91_audit_and_batch_planner_comprehensive() {
     let mut zp = ZonePolicyRule::new("ALLOW_HTTPS", AclAction::Permit);
     zp.src_zones.insert("IN");
     zp.dst_zones.insert("OUT");
-    zp.ip_protocols.push(IpProtocol::Tcp);
-    zp.dst_ports.push(PortRange::single(443));
+    zp.extras_mut().ip_protocols.push(IpProtocol::Tcp);
+    zp.extras_mut().dst_ports.push(PortRange::single(443));
     zp.stateful = true;
     fw.security_mut().zone_policies.push(zp.into());
     fw.routing_mut().static_routes.push(make_static(
@@ -943,8 +943,8 @@ fn b91_analysis_questions_overlays_filters_and_prefix_tracer() {
     let mut zp1 = ZonePolicyRule::new("Z1", AclAction::Permit);
     zp1.src_zones.insert("TRUST");
     zp1.dst_zones.insert("UNTRUST");
-    zp1.ip_protocols.push(IpProtocol::Tcp);
-    zp1.dst_ports.push(PortRange::single(443));
+    zp1.extras_mut().ip_protocols.push(IpProtocol::Tcp);
+    zp1.extras_mut().dst_ports.push(PortRange::single(443));
     o1.security_mut().zone_policies.push(zp1.into());
 
     add_l1_bidirectional(&mut l1, "o1", "Ethernet0", "o2", "Ethernet0");
@@ -1745,15 +1745,15 @@ fn b92_wave2_deep_coverage() {
     let mut zp_a = ZonePolicyRule::new("ALLOW_443", AclAction::Permit);
     zp_a.src_zones.insert("TRUST");
     zp_a.dst_zones.insert("UNTRUST");
-    zp_a.ip_protocols.push(IpProtocol::Tcp);
-    zp_a.dst_ports.push(PortRange::single(443));
+    zp_a.extras_mut().ip_protocols.push(IpProtocol::Tcp);
+    zp_a.extras_mut().dst_ports.push(PortRange::single(443));
     zdev.security_mut().zone_policies.push(zp_a.into());
 
     let mut zp_b = ZonePolicyRule::new("ALLOW_80", AclAction::Permit);
     zp_b.src_zones.insert("DMZ");
     zp_b.dst_zones.insert("UNTRUST");
-    zp_b.ip_protocols.push(IpProtocol::Tcp);
-    zp_b.dst_ports.push(PortRange::single(80));
+    zp_b.extras_mut().ip_protocols.push(IpProtocol::Tcp);
+    zp_b.extras_mut().dst_ports.push(PortRange::single(80));
     zdev.security_mut().zone_policies.push(zp_b.into());
 
     let snap_z = NetworkSnapshot::new().with_device("zdev", make_dev(zdev));

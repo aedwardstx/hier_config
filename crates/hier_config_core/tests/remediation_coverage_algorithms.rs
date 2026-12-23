@@ -1,3 +1,4 @@
+#![allow(clippy::assert_is_empty)]
 use hier_config_core::remediation::{
     children_equal, config_to_get_to_into, future_with_report, overwrite_with,
     strip_acl_sequence_number,

@@ -223,7 +223,7 @@ fn ir_domains_policy_qos_sdwan_mpls_lb_stp_nac_srv6_evpn() {
     let og = NetworkObjectGroup::new("OG1")
         .with_ipv6_prefix("2001:db8::/32".parse().expect("v6"))
         .with_fqdn("api.example.com");
-    assert_eq!(og.ipv6_prefixes.len(), 1);
+    assert_eq!(og.ipv6_prefixes().len(), 1);
     let _sog = ServiceObjectGroup::new("SOG1");
 
     let nat64 = NatRule {

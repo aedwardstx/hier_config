@@ -25,7 +25,7 @@ fn routed_iface(name: &str, ip: &str) -> NeutralInterface {
 fn make_device(ifaces: Vec<NeutralInterface>) -> NeutralDeviceConfig {
     let mut cfg = NeutralConfig::default();
     for iface in ifaces {
-        cfg.interfaces.insert(iface.name.clone(), iface);
+        cfg.interfaces.insert(iface.name.to_string(), iface);
     }
     NeutralDeviceConfig::new(cfg, ResidualConfig::empty())
 }

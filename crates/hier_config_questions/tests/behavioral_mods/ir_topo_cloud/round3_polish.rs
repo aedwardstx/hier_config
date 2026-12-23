@@ -230,17 +230,14 @@ fn round3_topology_canonicalize_veth_peers_and_cohort_interning() {
         let mut c = NeutralConfig::new();
         for g in 0..10 {
             let mut og = NetworkObjectGroup::new(format!("OG_{g}"));
-            og.prefixes
-                .push(format!("10.{g}.0.0/16").parse().expect("v4"));
+            og.push_prefix(format!("10.{g}.0.0/16").parse().expect("v4"));
             c.security_mut()
                 .network_object_groups
                 .insert(format!("OG_{g}"), Arc::new(og));
         }
         // Per-device 1-entry delta so overlay compression triggers (>= 70% overlap)
         let mut unique = NetworkObjectGroup::new(format!("DEV_ONLY_{i}"));
-        unique
-            .prefixes
-            .push(format!("172.16.{i}.0/24").parse().expect("v4"));
+        unique.push_prefix(format!("172.16.{i}.0/24").parse().expect("v4"));
         c.security_mut()
             .network_object_groups
             .insert(format!("DEV_ONLY_{i}"), Arc::new(unique));

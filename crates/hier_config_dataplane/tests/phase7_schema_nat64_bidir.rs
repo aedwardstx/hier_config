@@ -6,6 +6,7 @@
 //! 3. ECMP-safe symbolic stateful return (`SymbolicReachabilityEngine::reachability_bidirectional`)
 //!    distinguishing `BidirectionalAccepted` (HA-synced ECMP) vs. `PotentialAsymmetricFirewallDrop`
 //!    (unsynced non-HA ECMP / asymmetric return), verified via `TracerouteEngine::trace_bidirectional`.
+#![allow(clippy::assert_is_empty)]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -380,7 +381,7 @@ fn build_ecmp_stateful_fw_snapshot(ha_synced: bool) -> NetworkSnapshot {
         "Eth0".into(),
         iface_v4("Eth0", Ipv4Addr::new(10, 1, 0, 2), 24),
     );
-    client.routing.static_routes.push(route_v4(
+    client.routing_mut().static_routes.push(route_v4(
         Ipv4Addr::UNSPECIFIED,
         0,
         Ipv4Addr::new(10, 1, 0, 1),
@@ -402,12 +403,12 @@ fn build_ecmp_stateful_fw_snapshot(ha_synced: bool) -> NetworkSnapshot {
         "Eth2".into(),
         iface_v4("Eth2", Ipv4Addr::new(10, 10, 2, 1), 30),
     );
-    edge.routing.static_routes.push(route_v4(
+    edge.routing_mut().static_routes.push(route_v4(
         Ipv4Addr::new(10, 2, 0, 0),
         24,
         Ipv4Addr::new(10, 10, 1, 2),
     ));
-    edge.routing.static_routes.push(route_v4(
+    edge.routing_mut().static_routes.push(route_v4(
         Ipv4Addr::new(10, 2, 0, 0),
         24,
         Ipv4Addr::new(10, 10, 2, 2),
@@ -437,10 +438,10 @@ fn build_ecmp_stateful_fw_snapshot(ha_synced: bool) -> NetworkSnapshot {
             .insert("Eth0".into(), iface_v4("Eth0", in_ip, 30));
         fw.interfaces
             .insert("Eth1".into(), iface_v4("Eth1", out_ip, 30));
-        fw.routing
+        fw.routing_mut()
             .static_routes
             .push(route_v4(Ipv4Addr::new(10, 2, 0, 0), 24, out_gw));
-        fw.routing
+        fw.routing_mut()
             .static_routes
             .push(route_v4(Ipv4Addr::new(10, 1, 0, 0), 24, in_gw));
 
@@ -480,12 +481,12 @@ fn build_ecmp_stateful_fw_snapshot(ha_synced: bool) -> NetworkSnapshot {
         "Eth2".into(),
         iface_v4("Eth2", Ipv4Addr::new(10, 2, 0, 1), 24),
     );
-    core.routing.static_routes.push(route_v4(
+    core.routing_mut().static_routes.push(route_v4(
         Ipv4Addr::new(10, 1, 0, 0),
         24,
         Ipv4Addr::new(10, 20, 1, 1),
     ));
-    core.routing.static_routes.push(route_v4(
+    core.routing_mut().static_routes.push(route_v4(
         Ipv4Addr::new(10, 1, 0, 0),
         24,
         Ipv4Addr::new(10, 20, 2, 1),
@@ -498,7 +499,7 @@ fn build_ecmp_stateful_fw_snapshot(ha_synced: bool) -> NetworkSnapshot {
         "Eth0".into(),
         iface_v4("Eth0", Ipv4Addr::new(10, 2, 0, 2), 24),
     );
-    server.routing.static_routes.push(route_v4(
+    server.routing_mut().static_routes.push(route_v4(
         Ipv4Addr::UNSPECIFIED,
         0,
         Ipv4Addr::new(10, 2, 0, 1),
@@ -603,7 +604,7 @@ fn symbolic_nat64_end_to_end_matches_concrete_traceroute() {
         "Eth0".into(),
         iface_v6("Eth0", "2001:db8:1::10".parse().unwrap(), 64),
     );
-    client.routing.static_routes.push(route_v6(
+    client.routing_mut().static_routes.push(route_v6(
         "::".parse().unwrap(),
         0,
         "2001:db8:1::1".parse().unwrap(),

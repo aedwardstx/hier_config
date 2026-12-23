@@ -4,11 +4,11 @@
 //! [`CompiledPolicyStore`] compiles each unique `Arc<PolicyCatalog>` once per snapshot
 //! (keyed by `Arc::as_ptr`) into dense ordinal-indexed matchers:
 //! - [`CompiledPrefixList`]: pre-canonicalized IPv4/IPv6 network bits + masks.
-//! - [`CompiledCommunityList`]: standard community lists pre-packed to `u64` with
+//! - `CompiledCommunityList`: standard community lists pre-packed to `u64` with
 //!   well-known alias normalization (`no-export` <-> `65535:65281`, etc.).
 //! - [`CompiledAsPathList`]: structural AS-path regexes (`^$`, `.*`, `_ASN_`, `^ASN_`,
 //!   `_ASN$`, `^ASN$`, `^[0-9]+$`) evaluated directly on `&[u32]`.
-//! - [`CompiledRoutePolicy`]: compiled statements operating on [`PackedPolicyCtx`]
+//! - `CompiledRoutePolicy`: compiled statements operating on [`PackedPolicyCtx`]
 //!   with `Cow<'a, [u64]>` communities and `Cow<'a, [u32]>` AS-paths so read-only or
 //!   denied routes perform **zero** heap allocations.
 //!

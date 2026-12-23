@@ -366,7 +366,7 @@ pub(crate) fn rendered_children<'a>(tree: &'a Tree, header: &str) -> Vec<&'a str
 
 pub(crate) fn assert_next_vrf_static_route_unsupported(platforms: &[Platform]) {
     let mut model = NeutralConfig::new();
-    model.routing.static_routes.push(StaticRoute {
+    model.routing_mut().static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: ip_pfx("10.0.0.0/8"),
         next_hop: StaticRouteNextHop::NextVrf {

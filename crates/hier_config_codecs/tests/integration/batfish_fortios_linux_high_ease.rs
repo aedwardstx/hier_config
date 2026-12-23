@@ -209,14 +209,14 @@ end
     for (vdom, ip) in [("vdom-a", "10.1.0.10/32"), ("vdom-b", "10.2.0.10/32")] {
         let srv = format!("{vdom}::APP_SRV");
         let grp = format!("{vdom}::APP_GRP");
-        assert_eq!(net_group(m, &srv).prefixes, vec![v4_pfx(ip)]);
-        assert_eq!(net_group(m, &grp).nested_groups, vec![srv]);
+        assert_eq!(net_group(m, &srv).prefixes_vec(), vec![v4_pfx(ip)]);
+        assert_eq!(net_group(m, &grp).nested_groups(), vec![srv]);
         let pol = m
             .zone_policies()
             .iter()
             .find(|p| p.name == format!("{vdom}-allow"))
             .expect("vdom policy");
-        assert_eq!(pol.src_prefixes, vec![ip_pfx(ip)]);
+        assert_eq!(pol.src_prefixes(), vec![ip_pfx(ip)]);
         assert!(pol.dst_object_groups.contains(&grp));
     }
 }
@@ -277,7 +277,7 @@ end
     assert_eq!(m.system.hostname.as_deref(), Some("fgt-multi"));
     for (vdom, ip) in [("root", "10.0.0.53/32"), ("tenant1", "172.16.0.53/32")] {
         assert_eq!(
-            net_group(m, &format!("{vdom}::DNS_SRV")).prefixes,
+            net_group(m, &format!("{vdom}::DNS_SRV")).prefixes_vec(),
             vec![v4_pfx(ip)]
         );
         let pol = m
@@ -285,7 +285,7 @@ end
             .iter()
             .find(|p| p.name == format!("{vdom}-dns"))
             .expect("dns policy");
-        assert_eq!(pol.dst_prefixes, vec![ip_pfx(ip)]);
+        assert_eq!(pol.dst_prefixes(), vec![ip_pfx(ip)]);
     }
 }
 

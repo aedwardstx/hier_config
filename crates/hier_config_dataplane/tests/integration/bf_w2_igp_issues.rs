@@ -48,13 +48,13 @@ fn snapshot_from_models<'a>(
 #[test]
 fn bf_8567_eigrp_inter_as_redistribution_advertises_connected_and_learned_routes() {
     let mut r1 = router_v4("r1", "Loopback0=10.1.0.1/24; Gig0/0=192.0.2.1/30", &[]);
-    r1.routing
+    r1.routing_mut()
         .eigrp_processes
         .push(make_eigrp(10, &["10.1.0.0/24", "192.0.2.0/30"]));
 
     let r2_ifs = "Gig0/0=192.0.2.2/30; Gig0/1=198.51.100.1/30; Loopback10=10.2.10.1/24; Loopback99=10.2.99.1/24";
     let mut r2 = router_v4("r2", r2_ifs, &[]);
-    r2.routing.eigrp_processes.push(make_eigrp(
+    r2.routing_mut().eigrp_processes.push(make_eigrp(
         10,
         &["192.0.2.0/30", "10.2.10.0/24", "10.2.99.0/24"],
     ));
@@ -90,10 +90,10 @@ fn bf_8567_eigrp_inter_as_redistribution_advertises_connected_and_learned_routes
             route_map: Some("AS10_TO_AS20".into()),
         },
     );
-    r2.routing.eigrp_processes.push(e20_r2);
+    r2.routing_mut().eigrp_processes.push(e20_r2);
 
     let mut r3 = router_v4("r3", "Gig0/0=198.51.100.2/30", &[]);
-    r3.routing
+    r3.routing_mut()
         .eigrp_processes
         .push(make_eigrp(20, &["198.51.100.0/30"]));
 
@@ -113,7 +113,7 @@ fn bf_8313_bidirectional_eigrp_to_bgp_and_ibgp_to_eigrp_redistribution() {
             "r1",
             &[("Loopback0", "10.10.0.1/24"), ("Gig0/0", "192.0.2.1/30")],
         );
-        r1.routing
+        r1.routing_mut()
             .eigrp_processes
             .push(make_eigrp(100, &["10.10.0.0/24", "192.0.2.0/30"]));
 
@@ -130,7 +130,7 @@ fn bf_8313_bidirectional_eigrp_to_bgp_and_ibgp_to_eigrp_redistribution() {
             load: 1,
             mtu: 1500,
         });
-        r2.routing.eigrp_processes.push(e_r2);
+        r2.routing_mut().eigrp_processes.push(e_r2);
         let mut b_r2 = BgpProcess::new(65000);
         b_r2.router_id = Some(v4_addr("198.51.100.1"));
         b_r2.redistribute_eigrp = true;
@@ -138,7 +138,7 @@ fn bf_8313_bidirectional_eigrp_to_bgp_and_ibgp_to_eigrp_redistribution() {
         let peer_r3 = IpAddr::V4(v4_addr("198.51.100.2"));
         b_r2.neighbors
             .insert(peer_r3, make_bgp_neighbor(peer_r3, 65000));
-        r2.routing.bgp_processes.push(b_r2);
+        r2.routing_mut().bgp_processes.push(b_r2);
 
         let mut r3 = model_with_ifaces(
             "r3",
@@ -150,7 +150,7 @@ fn bf_8313_bidirectional_eigrp_to_bgp_and_ibgp_to_eigrp_redistribution() {
         let peer_r2 = IpAddr::V4(v4_addr("198.51.100.1"));
         b_r3.neighbors
             .insert(peer_r2, make_bgp_neighbor(peer_r2, 65000));
-        r3.routing.bgp_processes.push(b_r3);
+        r3.routing_mut().bgp_processes.push(b_r3);
 
         dataplane_from_models([("r1", r1), ("r2", r2), ("r3", r3)])
     };
@@ -221,7 +221,7 @@ fn bf_6070_and_6071_ospf_max_metric_stub_vs_transit_and_multi_router_selection()
                 ..OspfAdvancedConfig::default()
             }));
         }
-        dev.routing.ospf_processes.push(ospf);
+        dev.routing_mut().ospf_processes.push(ospf);
         dev
     };
     let r2_ifs = "Loopback0=10.2.2.2/32; Gig0/0=192.0.2.2/30; Gig0/1=192.0.2.5/30";
@@ -264,7 +264,7 @@ fn bf_7280_and_936_rip_network_matching_and_default_metric_redistribution() {
         "Gig0/0".into(),
         make_iface("Gig0/0", &["10.1.12.1/30", "172.16.5.1/24"]),
     );
-    r1.routing
+    r1.routing_mut()
         .static_routes
         .push(static_discard(DEFAULT_VRF, "198.51.100.0/24"));
 
@@ -272,7 +272,7 @@ fn bf_7280_and_936_rip_network_matching_and_default_metric_redistribution() {
     rip1.networks.push(v4("10.0.0.0/8"));
     rip1.passive_interfaces.insert("Loopback0".into());
     rip1.redistribute_static = true;
-    r1.routing.rip_processes.push(rip1.clone());
+    r1.routing_mut().rip_processes.push(rip1.clone());
     assert_eq!(
         rip_matching_interfaces(&r1, &rip1),
         vec!["Gig0/0", "Loopback0"]
@@ -281,7 +281,7 @@ fn bf_7280_and_936_rip_network_matching_and_default_metric_redistribution() {
     let mut r2 = model_with_ifaces("r2", &[("Gig0/0", "10.1.12.2/30")]);
     let mut rip2 = RipProcess::new();
     rip2.networks.push(v4("10.1.12.0/24"));
-    r2.routing.rip_processes.push(rip2);
+    r2.routing_mut().rip_processes.push(rip2);
 
     let snap = snapshot_from_models([("r1", r1), ("r2", r2)]);
     let topo = snap.synthesize();
@@ -423,7 +423,7 @@ fn bf_4090_eigrp_adjacency_and_routes_over_gre_ipsec_tunnel() {
         ..EigrpInterfaceConfig::default()
     });
     r1.interfaces.insert("Tunnel0".into(), tun1);
-    r1.routing
+    r1.routing_mut()
         .eigrp_processes
         .push(make_eigrp(50, &["10.100.1.0/24"]));
 
@@ -438,7 +438,7 @@ fn bf_4090_eigrp_adjacency_and_routes_over_gre_ipsec_tunnel() {
         "Tunnel0".into(),
         mk_tun("172.16.0.2/30", "198.51.100.2", "198.51.100.1"),
     );
-    r2.routing
+    r2.routing_mut()
         .eigrp_processes
         .push(make_eigrp(50, &["172.16.0.0/30", "10.200.2.0/24"]));
 
@@ -528,10 +528,10 @@ fn bf_1946_eigrp_k1_to_k6_composite_metric_and_neighbor_mismatch() {
     let mut r1 = model_with_ifaces("r1", &[("Gig0/0", "192.0.2.1/30")]);
     let mut e1 = make_eigrp(100, &["192.0.2.0/30"]);
     e1.k_values = EigrpKValues::new(1, 1, 1, 0, 0);
-    r1.routing.eigrp_processes.push(e1);
+    r1.routing_mut().eigrp_processes.push(e1);
 
     let mut r2 = model_with_ifaces("r2", &[("Gig0/0", "192.0.2.2/30")]);
-    r2.routing
+    r2.routing_mut()
         .eigrp_processes
         .push(make_eigrp(100, &["192.0.2.0/30"]));
 

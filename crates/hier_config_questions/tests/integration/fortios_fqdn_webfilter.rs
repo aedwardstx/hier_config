@@ -150,23 +150,23 @@ fn fortios_fqdn_isdb_and_webfilter_lower_and_round_trip() {
     let dev = lower_fortios(FORTIOS_FQDN_ISDB_WEBFILTER_CFG);
     let sec = dev.neutral.security.as_deref().unwrap();
     assert_eq!(
-        sec.network_object_groups["api-host"].fqdns,
+        sec.network_object_groups["api-host"].fqdns(),
         vec!["api.example.com"]
     );
     assert_eq!(
-        sec.network_object_groups["partner-cdn"].fqdns,
+        sec.network_object_groups["partner-cdn"].fqdns(),
         vec!["*.cdn.example.org"]
     );
 
     // 2. ISDB and webfilter-profile preserved on ZonePolicyRule
     assert_eq!(dev.neutral.zone_policies().len(), 3);
     assert_eq!(
-        dev.neutral.zone_policies()[0].webfilter_profile.as_deref(),
+        dev.neutral.zone_policies()[0].webfilter_profile(),
         Some("corp-web")
     );
     assert!(
         dev.neutral.zone_policies()[1]
-            .internet_services
+            .internet_services()
             .contains("Microsoft-Office365")
     );
 
@@ -195,7 +195,7 @@ fn fortios_fqdn_isdb_and_webfilter_lower_and_round_trip() {
     let re = lower_fortios(&rendered_text);
     let re_sec = re.neutral.security.as_deref().unwrap();
     assert_eq!(
-        re_sec.network_object_groups["api-host"].fqdns,
+        re_sec.network_object_groups["api-host"].fqdns(),
         vec!["api.example.com"]
     );
     assert_eq!(re_sec.webfilter_profiles["corp-web"].entries.len(), 2);

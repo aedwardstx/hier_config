@@ -774,13 +774,9 @@ pub(super) fn verify_bgp_session_internal_with_index(
         }
 
         // Also check eBGP multihop missing on listener even when initiator set `ebgp-multihop N`!
-        if gtsm_fail.is_none()
-            && is_ebgp
-            && (syn_res.max_hops > 1 || ack_res.max_hops > 1)
-            && (ttl_from_local < syn_res.max_hops.max(ack_res.max_hops)
-                || ttl_from_peer < syn_res.max_hops.max(ack_res.max_hops))
-        {
-            let req = syn_res.max_hops.max(ack_res.max_hops);
+        let req = syn_res.max_hops.max(ack_res.max_hops);
+        let ttl_too_short = ttl_from_local < req || ttl_from_peer < req;
+        if gtsm_fail.is_none() && is_ebgp && req > 1 && ttl_too_short {
             let cfg_ttl = ttl_from_local.min(ttl_from_peer);
             gtsm_fail = Some((
                 ObstructionCause::TtlExceededMultihop {

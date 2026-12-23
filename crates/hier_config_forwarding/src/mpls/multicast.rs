@@ -793,7 +793,7 @@ mod tests {
                         ("Ethernet2", e2),
                     ],
                 );
-                n.routing.bgp_processes.push(BgpProcess::new(65001));
+                n.routing_mut().bgp_processes.push(BgpProcess::new(65001));
                 n.multicast_mut().mpls_mut().mldp_enabled = true;
                 n.multicast_mut().mpls_mut().mldp_mofrr = true;
                 n

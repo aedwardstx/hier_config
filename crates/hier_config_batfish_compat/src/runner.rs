@@ -2740,6 +2740,11 @@ fn simple_regex_match(pat: &[u8], text: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::cognitive_complexity,
+    clippy::too_many_lines,
+    reason = "table-driven runner tests exercise many comparator branches in one case"
+)]
 mod tests {
     use super::*;
     use crate::test_util::TempDir;
@@ -2747,7 +2752,10 @@ mod tests {
     use serde_json::json;
 
     fn jmap(val: Value) -> Map<String, Value> {
-        val.as_object().cloned().expect("expected JSON object")
+        match val {
+            Value::Object(map) => map,
+            other => panic!("expected JSON object, got {other}"),
+        }
     }
 
     fn jrows(val: Value) -> Vec<Map<String, Value>> {

@@ -281,9 +281,9 @@ zone-pair security ZP_IN_OUT source INSIDE destination OUTSIDE
     assert_eq!(rule.action, AclAction::Permit);
     assert_all!(
         rule.stateful,
-        rule.ip_protocols.contains(&IpProtocol::Tcp),
-        rule.dst_ports.contains(&PortRange::single(443)),
-        rule.src_prefixes.contains(&ip_pfx("10.1.0.0/24")),
+        rule.ip_protocols().contains(&IpProtocol::Tcp),
+        rule.dst_ports().contains(&PortRange::single(443)),
+        rule.src_prefixes().contains(&ip_pfx("10.1.0.0/24")),
     );
 }
 

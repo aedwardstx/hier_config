@@ -111,7 +111,7 @@ pub use routing::is_junos_non_default_rib_name;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JuniperJunosCodec;
 
-/// Shared static [`JuniperJunosCodec`] instance registered in [`crate::codec_for_platform`].
+/// Shared static [`JuniperJunosCodec`] instance registered in `crate::codec_for_platform`.
 pub static JUNIPER_JUNOS_CODEC: JuniperJunosCodec = JuniperJunosCodec;
 
 struct JE<'a>(&'a mut Tree);

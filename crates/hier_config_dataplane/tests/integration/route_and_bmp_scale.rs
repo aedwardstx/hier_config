@@ -153,7 +153,7 @@ fn packed_vrf_rib_and_bgp_table_round_trip_losslessly() {
     );
     sr1.admin_distance = Some(5);
     sr1.tag = Some(42);
-    cfg.routing.static_routes.extend([
+    cfg.routing_mut().static_routes.extend([
         sr1,
         static_discard(v4_prefix(198, 51, 100, 0, 24)),
         static_if_ip(
@@ -208,19 +208,19 @@ fn build_fifty_leaf_snapshot() -> NetworkSnapshot {
             ],
         );
 
-        cfg.routing.static_routes.push(static_if_ip(
+        cfg.routing_mut().static_routes.push(static_if_ip(
             v4_prefix(0, 0, 0, 0, 0),
             "Ethernet1",
             spine_ip,
         ));
         for j in 0u8..16 {
-            cfg.routing.static_routes.push(static_if_ip(
+            cfg.routing_mut().static_routes.push(static_if_ip(
                 v4_prefix(203, 0, 113, j * 16, 28),
                 "Ethernet1",
                 spine_ip,
             ));
         }
-        cfg.routing
+        cfg.routing_mut()
             .static_routes
             .push(static_discard(v4_prefix(203, 0, 113, 240, 28)));
 
@@ -466,7 +466,7 @@ fn bmp_oracle_diff_classifies_three_discrepancy_buckets() {
 fn simd_packed_rib_lookup_and_bgp_attr_membership() {
     let mut cfg = model_with_ifaces("r-simd", &[("Ethernet0", "10.0.0.1/24")]);
     for i in 0u8..32 {
-        cfg.routing
+        cfg.routing_mut()
             .static_routes
             .push(static_discard(v4_prefix(198, 51, i, 0, 24)));
     }

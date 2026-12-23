@@ -17,6 +17,7 @@
 //! 5. Incremental `fork_with_snapshot()` <-> cold `Dataplane::from_snapshot()` equivalence
 
 #![forbid(unsafe_code)]
+#![allow(clippy::assert_is_empty)]
 
 use std::collections::BinaryHeap;
 use std::sync::Condvar;

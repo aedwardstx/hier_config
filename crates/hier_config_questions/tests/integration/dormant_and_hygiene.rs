@@ -325,7 +325,7 @@ fn programmatic_neutral_config_structure_hygiene_via_derived_structure_graph() {
     model.system.hostname = Some("prog-r1".to_string());
     let mut gi0 = InterfaceConfig::new("GigabitEthernet0/0");
     gi0.security_mut().ingress_ipv4_acl = Some("EDGE_IN".to_string());
-    model.interfaces.insert(gi0.name.clone(), gi0);
+    model.interfaces.insert(gi0.name.to_string(), gi0);
 
     let snap_undef = snap_from_models([("prog-r1", model.clone())]);
     let undef = UndefinedReferencesQuestion::new().execute(&snap_undef);

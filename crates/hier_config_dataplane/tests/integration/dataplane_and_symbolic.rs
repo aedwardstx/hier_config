@@ -87,7 +87,7 @@ fn build_r1() -> NeutralConfig {
 
     let mut high_ad = static_discard(DEFAULT_VRF, "10.4.4.4/32");
     high_ad.admin_distance = Some(200);
-    r1.routing.static_routes.extend([
+    r1.routing_mut().static_routes.extend([
         s_ip("10.4.4.4/32", 10, 0, 12, 2),
         s_ip("10.4.4.4/32", 10, 0, 13, 2),
         high_ad,
@@ -140,7 +140,7 @@ fn build_r2() -> NeutralConfig {
             permit_all_line(20),
         ],
     );
-    r2.routing.static_routes.extend([
+    r2.routing_mut().static_routes.extend([
         s_ip("10.4.4.4/32", 10, 0, 24, 2),
         static_ip_addr(
             DEFAULT_VRF,
@@ -310,7 +310,7 @@ fn recursive_static_routes_and_cycle_guard() {
     let mut floating_backup = s_ip("10.3.0.0/24", 10, 0, 0, 2);
     floating_backup.admin_distance = Some(10);
 
-    cfg.routing.static_routes.extend([
+    cfg.routing_mut().static_routes.extend([
         s_ip("10.1.0.0/24", 10, 0, 0, 2),
         s_ip("10.2.0.0/24", 10, 1, 0, 1),
         floating_primary,

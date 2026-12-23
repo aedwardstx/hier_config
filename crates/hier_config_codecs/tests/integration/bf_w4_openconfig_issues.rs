@@ -300,7 +300,7 @@ fn simulate_ipv4_traceroute(
                     path,
                     TraceOutcome::Delivered {
                         node: current,
-                        interface: iface.name.clone(),
+                        interface: iface.name.to_string(),
                     },
                 );
             }

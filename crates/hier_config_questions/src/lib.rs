@@ -1,8 +1,9 @@
 //! Batfish-analogous network verification questions, deterministic tabular
-//! [`AnswerTable`] outputs, and composable [`Assertion`] evaluators for
+//! `AnswerTable` outputs, and composable `Assertion` evaluators for
 //! `hier_config`.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::assert_is_empty))]
 
 pub(crate) use hier_config_auditors::{resiliency_security, site_symmetry};
 #[cfg(test)]

@@ -217,7 +217,7 @@ pub struct LazyFileEntry {
     pub inventory_pinned: bool,
 }
 
-/// A live loaded snapshot stored in [`crate::registry::SnapshotRegistry`].
+/// A live loaded snapshot stored in `crate::registry::SnapshotRegistry`.
 #[derive(Debug, Clone)]
 pub struct LoadedDataset {
     /// Canonical snapshot identifier.

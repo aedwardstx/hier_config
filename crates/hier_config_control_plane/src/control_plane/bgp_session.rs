@@ -2389,7 +2389,7 @@ pub fn decode_packed_rib_next_hop(packed: &PackedVrfRib, nh: CompactNextHop) -> 
 }
 
 /// Zero-unpack longest-prefix match over a [`PackedVrfRib`] backed by [`RouteArena`],
-/// using [`PrefixArena::v4_len_mask`] / `v6_len_mask` and 8-lane SIMD prefix masking
+/// using `PrefixArena::v4_len_mask` / `v6_len_mask` and 8-lane SIMD prefix masking
 /// to probe only active prefix lengths.
 pub fn longest_prefix_match_packed<'a>(
     packed: &'a PackedVrfRib,

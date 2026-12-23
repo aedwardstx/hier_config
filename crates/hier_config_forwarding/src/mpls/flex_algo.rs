@@ -332,7 +332,7 @@ mod tests {
                 affinity_include_all: Vec::new(),
             },
         );
-        cfg.routing.isis_processes.push(proc);
+        cfg.routing_mut().isis_processes.push(proc);
         (hostname.into(), NeutralDeviceConfig::from_model(cfg))
     }
 

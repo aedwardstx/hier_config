@@ -4,6 +4,7 @@
 //! via [`TextMatch`], parsing, rule evaluation, and hierarchical remediation diffing.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::assert_is_empty))]
 
 pub mod arena;
 pub mod constructors;

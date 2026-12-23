@@ -1,4 +1,5 @@
 //! Ports the upstream/next `_idempotency_key` cases and `FortiOS` #225 crash guard.
+#![allow(clippy::assert_is_empty)]
 
 use hier_config_core::{Driver, MatchRule, Platform, StringPattern, Tree, parse_fast};
 

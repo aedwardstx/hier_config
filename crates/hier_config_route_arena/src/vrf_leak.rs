@@ -1,7 +1,7 @@
 //! Cross-VRF route leaking engine: automatic BGP Route-Target import/export
 //! leaking and named RIB-group cross-VRF installation.
 //!
-//! Leaked routes are installed in the target VRF's [`VrfRib`] with
+//! Leaked routes are installed in the target VRF's `VrfRib` with
 //! [`RibNextHop::NextVrf`] pointing at the source VRF so FIB compilation
 //! (`FibAction::NextVrf`) and concrete/symbolic traceroute resolve the
 //! cross-VRF next-hop seamlessly without duplicating interface state.

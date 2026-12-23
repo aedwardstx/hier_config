@@ -171,12 +171,12 @@ fn build_spine(spine_idx: u8) -> NeutralDeviceConfig {
         );
     }
     let rid = v4a(10, 0, 0, spine_idx);
-    cfg.routing
+    cfg.routing_mut()
         .ospf_processes
         .push(make_ospf(rid, &[], &ospf_nets));
     let mut ospfv3 = Ospfv3Process::new("1");
     ospfv3.router_id = Some(rid);
-    cfg.routing.ospfv3_processes.push(ospfv3);
+    cfg.routing_mut().ospfv3_processes.push(ospfv3);
 
     let mut bgp = BgpProcess::new(65_000);
     bgp.router_id = Some(rid);
@@ -205,7 +205,7 @@ fn build_spine(spine_idx: u8) -> NeutralDeviceConfig {
         wan_nbr.import_policy = Some("FROM_WAN1".to_string());
     }
     bgp.neighbors.insert(wan_ip, wan_nbr);
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
     NeutralDeviceConfig::from_model(cfg)
 }
 
@@ -240,12 +240,14 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
     let rid = v4a(10, 0, 1, leaf_idx);
     let mut ospfv3 = Ospfv3Process::new("1");
     ospfv3.router_id = Some(rid);
-    cfg.routing.ospfv3_processes.push(ospfv3);
+    cfg.routing_mut().ospfv3_processes.push(ospfv3);
 
     if leaf_idx == 1 {
-        cfg.routing
-            .ospf_processes
-            .push(make_ospf(v4a(10, 0, 1, 1), &[], &[("10.1.1.0/30", 0)]));
+        cfg.routing_mut().ospf_processes.push(make_ospf(
+            v4a(10, 0, 1, 1),
+            &[],
+            &[("10.1.1.0/30", 0)],
+        ));
         let disc = StaticRouteNextHop::Discard;
         let nh = |a, b, c, d| StaticRouteNextHop::Ip {
             address: ip4(a, b, c, d),
@@ -253,7 +255,7 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
         let nv = StaticRouteNextHop::NextVrf {
             vrf: DEFAULT_VRF.into(),
         };
-        cfg.routing.static_routes.extend([
+        cfg.routing_mut().static_routes.extend([
             make_static(DEFAULT_VRF, "10.10.1.0/24", disc.clone(), Some(999)),
             make_static(DEFAULT_VRF, "192.0.2.128/25", nh(10, 1, 1, 2), Some(101)),
             make_static(DEFAULT_VRF, "192.0.2.240/28", disc.clone(), Some(666)),
@@ -273,7 +275,7 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
         bgp.neighbors
             .insert(spine_ip, make_bgp_neighbor_comm(spine_ip, 65_000));
     }
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
     NeutralDeviceConfig::from_model(cfg)
 }
 
@@ -319,7 +321,7 @@ fn build_wan(wan_idx: u8) -> NeutralDeviceConfig {
     let mut nbr = make_bgp_neighbor_comm(spine_ip, 65_000);
     nbr.export_policy = Some(policy_name);
     bgp.neighbors.insert(spine_ip, nbr);
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
     NeutralDeviceConfig::from_model(cfg)
 }
 
@@ -986,7 +988,7 @@ fn fork_with_snapshot_reconverges_on_routing_delta() {
         .get_mut("leaf1")
         .expect("leaf1")
         .neutral
-        .routing
+        .routing_mut()
         .static_routes
         .push(make_static(
             DEFAULT_VRF,

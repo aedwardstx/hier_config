@@ -2,7 +2,7 @@
 //! modeling, and topology gap coverage.
 
 #![forbid(unsafe_code)]
-#![allow(dead_code)]
+#![allow(dead_code, clippy::assert_is_empty)]
 
 #[path = "behavioral_mods/ir_topo_cloud.rs"]
 mod ir_topo_cloud;

@@ -1282,7 +1282,7 @@ fn named_object_rank(body: &str) -> Option<u8> {
     }
 }
 
-/// Stably reorders `stanzas` by [`stanza_order_key`] so definitions precede attachments
+/// Stably reorders `stanzas` by `stanza_order_key` so definitions precede attachments
 /// and deletions follow detachments.
 #[must_use]
 pub fn reorder_stanzas_safely(stanzas: &[Vec<String>]) -> Vec<Vec<String>> {

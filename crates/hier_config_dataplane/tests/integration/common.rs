@@ -259,7 +259,7 @@ pub(crate) fn make_bgp_device(
         };
         bgp.neighbors.insert(ip, nbr);
     }
-    dev.neutral.routing.bgp_processes.push(bgp);
+    dev.neutral.routing_mut().bgp_processes.push(bgp);
     dev
 }
 
@@ -562,7 +562,7 @@ pub(crate) fn assert_trace_disp(
 }
 
 pub(crate) fn bgp_nbr_mut(dev: &mut NeutralDeviceConfig, peer: IpAddr) -> &mut BgpNeighbor {
-    dev.neutral.routing.bgp_processes[0]
+    dev.neutral.routing_mut().bgp_processes[0]
         .neighbors
         .get_mut(&peer)
         .unwrap_or_else(|| panic!("missing bgp neighbor {peer}"))
@@ -893,7 +893,7 @@ pub(crate) fn router_v4(name: &str, ifaces: &str, statics: &[(&str, &str)]) -> N
         .collect();
     let mut cfg = model_with_ifaces(name, &pairs);
     for &(pfx, nh) in statics {
-        cfg.routing
+        cfg.routing_mut()
             .static_routes
             .push(static_ip(DEFAULT_VRF, pfx, v4_addr(nh)));
     }
@@ -1078,7 +1078,7 @@ pub(crate) fn bgp_route_opt<'a>(
 }
 
 pub(crate) fn set_confed(dev: &mut NeutralDeviceConfig, id: u32, peers: &[u32]) {
-    let b = &mut dev.neutral.routing.bgp_processes[0];
+    let b = &mut dev.neutral.routing_mut().bgp_processes[0];
     b.confederation_id = Some(id);
     b.confederation_peers = peers.to_vec();
 }

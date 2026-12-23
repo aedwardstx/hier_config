@@ -67,7 +67,7 @@ fn ipv6_acl_object_groups_shadowing_search_and_unknowns_symmetry() {
     cfg.security_mut().service_object_groups.insert(
         "HTTPS_SVC".to_string(),
         Arc::new(ServiceObjectGroup {
-            name: "HTTPS_SVC".to_string(),
+            name: "HTTPS_SVC".to_string().into(),
             entries: vec![ServiceObjectEntry {
                 protocol: IpProtocol::Tcp,
                 src_ports: Vec::new(),
@@ -195,14 +195,14 @@ fn ipv6_pbr_concrete_and_symbolic_and_nat66_symbolic_symmetry() {
         .ipv6_addresses
         .push("2001:db8:a::1/64".parse().expect("v6"));
     eth0.security_mut().pbr_policy = Some("PBR_V6".to_string());
-    cfg.interfaces.insert(eth0.name.clone(), eth0);
+    cfg.interfaces.insert(eth0.name.to_string(), eth0);
 
     let mut lo1 = NeutralInterface::new("Loopback1");
     lo1.l3_mut().vrf = Some("ALT".to_string());
     lo1.l3_mut()
         .ipv6_addresses
         .push("2001:db8:b::1/128".parse().expect("v6"));
-    cfg.interfaces.insert(lo1.name.clone(), lo1);
+    cfg.interfaces.insert(lo1.name.to_string(), lo1);
 
     add_ipv6_acl(
         &mut cfg,
@@ -307,7 +307,7 @@ fn ipv6_route_policy_acl_and_vpnv6_evpn_type5_export_symmetry() {
         eth1.l3_mut()
             .ipv6_addresses
             .push(tenant_v6.parse().expect("v6"));
-        m.interfaces.insert(eth1.name.clone(), eth1);
+        m.interfaces.insert(eth1.name.to_string(), eth1);
 
         // Underlay static route to remote VTEP
         let nh = if link_ip.ends_with(".1") {

@@ -328,7 +328,7 @@ macro_rules! define_table_question {
             }
         }
         impl $name {
-            /// Executes this question and returns a deterministically sorted [`AnswerTable`].
+            /// Executes this question and returns a deterministically sorted `AnswerTable`.
             #[must_use]
             pub fn execute(&$self, $inp: $inp_ty) -> $crate::answer::AnswerTable {
                 let mut $rows = Vec::new();

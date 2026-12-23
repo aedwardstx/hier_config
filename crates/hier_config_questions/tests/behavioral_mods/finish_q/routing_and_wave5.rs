@@ -1114,8 +1114,8 @@ fn b90_finish_wave5_isis_mgmt_fw_qos_policy_path() {
     let mut zp_allow = ZonePolicyRule::new("ALLOW_443", AclAction::Permit);
     zp_allow.src_zones.insert("TRUST");
     zp_allow.dst_zones.insert("UNTRUST");
-    zp_allow.ip_protocols.push(IpProtocol::Tcp);
-    zp_allow.dst_ports.push(PortRange::single(443));
+    zp_allow.extras_mut().ip_protocols.push(IpProtocol::Tcp);
+    zp_allow.extras_mut().dst_ports.push(PortRange::single(443));
     zp_allow.stateful = true;
     fw.security_mut().zone_policies.push(zp_allow.into());
 

@@ -1099,7 +1099,7 @@ mod tests {
             prefix: v4_pfx(&format!("10.{site_idx}.0.0/16")),
             area: 0,
         });
-        model.routing.ospf_processes.push(ospf);
+        model.routing_mut().ospf_processes.push(ospf);
 
         let mut bgp = BgpProcess::new(asn);
         bgp.router_id = Some(Ipv4Addr::new(10, 255, site_idx, 1));
@@ -1112,7 +1112,7 @@ mod tests {
         nbr.remote_as = Some(65000);
         nbr.export_policy = Some("RM-WAN-OUT".to_string());
         bgp.neighbors.insert(peer_ip, nbr);
-        model.routing.bgp_processes.push(bgp);
+        model.routing_mut().bgp_processes.push(bgp);
 
         push_static_ip(&mut model, "0.0.0.0/0", &format!("172.16.{site_idx}.2"));
         let mut line = AclLine::new(AclAction::Permit);

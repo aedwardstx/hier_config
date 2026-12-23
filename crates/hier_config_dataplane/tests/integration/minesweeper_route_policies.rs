@@ -341,7 +341,7 @@ fn compare_peer_group_policies_checks_inbound_and_outbound() {
     let mut bgp = BgpProcess::new(65001);
     bgp.peer_groups.insert(pg_a.name.clone(), pg_a);
     bgp.peer_groups.insert(pg_b.name.clone(), pg_b);
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
 
     assert!(
         compare_peer_group_policies(
@@ -752,7 +752,7 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
         pg_b.name = "PG_B".to_string();
         bgp.peer_groups.insert("PG_A".into(), pg_a);
         bgp.peer_groups.insert("PG_B".into(), pg_b);
-        cfg.routing.bgp_processes.push(bgp);
+        cfg.routing_mut().bgp_processes.push(bgp);
         cfg
     };
     let opts = PolicyEvalOptions::new();
@@ -760,7 +760,7 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
     // 1. distribute_list_in & distribute_list_out
     for dir in [RoutePolicyDirection::In, RoutePolicyDirection::Out] {
         let mut cfg = make_base();
-        let pg_a = cfg.routing.bgp_processes[0]
+        let pg_a = cfg.routing_mut().bgp_processes[0]
             .peer_groups
             .get_mut("PG_A")
             .unwrap();
@@ -778,7 +778,7 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
     // 2. filter_list_in & filter_list_out
     for dir in [RoutePolicyDirection::In, RoutePolicyDirection::Out] {
         let mut cfg = make_base();
-        let pg_a = cfg.routing.bgp_processes[0]
+        let pg_a = cfg.routing_mut().bgp_processes[0]
             .peer_groups
             .get_mut("PG_A")
             .unwrap();
@@ -796,7 +796,7 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
     // 3. send_community & send_extended_community
     {
         let mut cfg = make_base();
-        cfg.routing.bgp_processes[0]
+        cfg.routing_mut().bgp_processes[0]
             .peer_groups
             .get_mut("PG_B")
             .unwrap()
@@ -820,7 +820,7 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
     }
     {
         let mut cfg = make_base();
-        cfg.routing.bgp_processes[0]
+        cfg.routing_mut().bgp_processes[0]
             .peer_groups
             .get_mut("PG_B")
             .unwrap()
@@ -847,7 +847,7 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
     //    suppress_peer_as_on_export, local_as_no_prepend, local_as_replace_as
     {
         let mut cfg = make_base();
-        cfg.routing.bgp_processes[0]
+        cfg.routing_mut().bgp_processes[0]
             .peer_groups
             .get_mut("PG_A")
             .unwrap()
@@ -871,7 +871,7 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
     }
     {
         let mut cfg = make_base();
-        cfg.routing.bgp_processes[0]
+        cfg.routing_mut().bgp_processes[0]
             .peer_groups
             .get_mut("PG_A")
             .unwrap()
@@ -895,7 +895,7 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
     }
     {
         let mut cfg = make_base();
-        let pg_a = cfg.routing.bgp_processes[0]
+        let pg_a = cfg.routing_mut().bgp_processes[0]
             .peer_groups
             .get_mut("PG_A")
             .unwrap();
@@ -920,7 +920,7 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
     }
     {
         let mut cfg = make_base();
-        cfg.routing.bgp_processes[0]
+        cfg.routing_mut().bgp_processes[0]
             .peer_groups
             .get_mut("PG_A")
             .unwrap()
@@ -944,7 +944,7 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
     }
     {
         let mut cfg = make_base();
-        cfg.routing.bgp_processes[0]
+        cfg.routing_mut().bgp_processes[0]
             .peer_groups
             .get_mut("PG_A")
             .unwrap()
@@ -963,7 +963,7 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
     }
     {
         let mut cfg = make_base();
-        cfg.routing.bgp_processes[0]
+        cfg.routing_mut().bgp_processes[0]
             .peer_groups
             .get_mut("PG_A")
             .unwrap()
@@ -986,13 +986,13 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
     {
         let mut cfg = make_base();
         for name in ["PG_A", "PG_B"] {
-            cfg.routing.bgp_processes[0]
+            cfg.routing_mut().bgp_processes[0]
                 .peer_groups
                 .get_mut(name)
                 .unwrap()
                 .local_as = Some(65099);
         }
-        cfg.routing.bgp_processes[0]
+        cfg.routing_mut().bgp_processes[0]
             .peer_groups
             .get_mut("PG_A")
             .unwrap()
@@ -1017,13 +1017,13 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
     {
         let mut cfg = make_base();
         for name in ["PG_A", "PG_B"] {
-            cfg.routing.bgp_processes[0]
+            cfg.routing_mut().bgp_processes[0]
                 .peer_groups
                 .get_mut(name)
                 .unwrap()
                 .local_as = Some(65099);
         }
-        cfg.routing.bgp_processes[0]
+        cfg.routing_mut().bgp_processes[0]
             .peer_groups
             .get_mut("PG_A")
             .unwrap()
@@ -1049,10 +1049,10 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
     // 5. undefined_route_map_permits, default_local_preference, maxas_limit, ipv6_unicast
     {
         let mut cfg = make_base();
-        cfg.routing.bgp_processes[0].undefined_route_map_permits = true;
-        cfg.routing.bgp_processes[0].default_local_preference = Some(220);
-        cfg.routing.bgp_processes[0].maxas_limit = Some(5);
-        cfg.routing.bgp_processes[0]
+        cfg.routing_mut().bgp_processes[0].undefined_route_map_permits = true;
+        cfg.routing_mut().bgp_processes[0].default_local_preference = Some(220);
+        cfg.routing_mut().bgp_processes[0].maxas_limit = Some(5);
+        cfg.routing_mut().bgp_processes[0]
             .peer_groups
             .get_mut("PG_A")
             .unwrap()
@@ -1071,7 +1071,7 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
         assert!(diff.is_none());
 
         // Flip undefined_route_map_permits = false -> PG_A denies while PG_B permits!
-        cfg.routing.bgp_processes[0].undefined_route_map_permits = false;
+        cfg.routing_mut().bgp_processes[0].undefined_route_map_permits = false;
         let (diff2, st2) = try_compare_peer_group_policies(
             &cfg,
             "PG_A",
@@ -1106,7 +1106,7 @@ fn phase5_complete_effective_peer_policy_catches_all_i08_divergences() {
             activated_neighbors: vec![v6a, v6b],
             ..BgpIpv6UnicastConfig::default()
         });
-        cfg.routing.bgp_processes.push(bgp);
+        cfg.routing_mut().bgp_processes.push(bgp);
 
         let diff = compare_neighbor_policies(&cfg, ip_a, ip_b, RoutePolicyDirection::In)
             .expect("ipv6_unicast neighbor policy diff must be caught");

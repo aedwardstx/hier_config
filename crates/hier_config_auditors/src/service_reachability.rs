@@ -898,7 +898,7 @@ mod tests {
     }
 
     fn push_route(cfg: &mut NeutralConfig, vrf: &str, prefix: &str, nh: IpAddr) {
-        cfg.routing.static_routes.push(StaticRoute {
+        cfg.routing_mut().static_routes.push(StaticRoute {
             vrf: vrf.to_string(),
             prefix: ip_pfx(prefix),
             next_hop: StaticRouteNextHop::Ip { address: nh },

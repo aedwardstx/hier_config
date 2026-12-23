@@ -64,7 +64,9 @@ fn eigrp_basic(spec: &str, asn: u32, nets: &[&str]) -> NeutralConfig {
         cfg.interfaces
             .insert(name.into(), routed_iface(name, ip, None, None));
     }
-    cfg.routing.eigrp_processes.push(make_eigrp(asn, nets));
+    cfg.routing_mut()
+        .eigrp_processes
+        .push(make_eigrp(asn, nets));
     cfg
 }
 
@@ -75,9 +77,9 @@ fn eigrp_adjacency_mismatch_as_kvalues_and_passive() {
     let r1 = eigrp_basic(r1_s, 100, &["192.0.2.0/24"]);
     let r2 = eigrp_basic("GigabitEthernet0/1=192.0.2.2/30", 200, &["192.0.2.0/24"]);
     let mut r3 = eigrp_basic("GigabitEthernet0/1=192.0.2.6/30", 100, &["192.0.2.0/24"]);
-    r3.routing.eigrp_processes[0].k_values = EigrpKValues::new(1, 0, 2, 0, 0);
+    r3.routing_mut().eigrp_processes[0].k_values = EigrpKValues::new(1, 0, 2, 0, 0);
     let mut r4 = eigrp_basic("GigabitEthernet0/1=192.0.2.10/30", 100, &["192.0.2.0/24"]);
-    r4.routing.eigrp_processes[0]
+    r4.routing_mut().eigrp_processes[0]
         .passive_interfaces
         .insert(g1.into());
     let mut r5 = eigrp_basic(
@@ -85,7 +87,7 @@ fn eigrp_adjacency_mismatch_as_kvalues_and_passive() {
         100,
         &["192.0.2.0/24", "203.0.113.5/32"],
     );
-    r5.routing.eigrp_processes[0]
+    r5.routing_mut().eigrp_processes[0]
         .passive_interfaces
         .insert("Loopback0".into());
 
@@ -123,7 +125,9 @@ fn eigrp_router(ifaces: &[(&str, &str, u32, u32)], extra_nets: &[&str]) -> Neutr
     }
     let mut nets = vec!["192.0.2.0/24"];
     nets.extend_from_slice(extra_nets);
-    cfg.routing.eigrp_processes.push(make_eigrp(100, &nets));
+    cfg.routing_mut()
+        .eigrp_processes
+        .push(make_eigrp(100, &nets));
     cfg
 }
 
@@ -205,11 +209,11 @@ fn eigrp_internal_vs_external_admin_distance() {
     );
     let mut r2 = eigrp_basic("GigabitEthernet0/1=192.0.2.2/30", 100, &["192.0.2.0/24"]);
     for pfx in ["198.51.100.0/24", "203.0.113.0/24"] {
-        r2.routing
+        r2.routing_mut()
             .static_routes
             .push(static_discard(DEFAULT_VRF, pfx));
     }
-    r2.routing.eigrp_processes[0].redistribute_static = true;
+    r2.routing_mut().eigrp_processes[0].redistribute_static = true;
     let r3 = eigrp_basic(
         "GigabitEthernet0/1=192.0.2.6/30; Loopback0=203.0.113.1/24",
         100,
@@ -245,7 +249,7 @@ fn rip_node(ifaces: &[(&str, &str)]) -> NeutralConfig {
     let mut rip = RipProcess::new();
     rip.networks
         .extend([v4_pfx("192.0.2.0/24"), v4_pfx("203.0.113.0/24")]);
-    cfg.routing.rip_processes.push(rip);
+    cfg.routing_mut().rip_processes.push(rip);
     cfg
 }
 
@@ -334,21 +338,23 @@ fn add_multi_protocol_processes(
     if advertise_lo {
         nets.push("203.0.113.99/32");
     }
-    cfg.routing.eigrp_processes.push(make_eigrp(100, &nets));
+    cfg.routing_mut()
+        .eigrp_processes
+        .push(make_eigrp(100, &nets));
 
     let ospf_nets: Vec<(&str, u32)> = nets.iter().map(|&n| (n, 0)).collect();
     let mut ospf = make_ospf(router_id, &[], &ospf_nets);
     ospf.router_id = None;
-    cfg.routing.ospf_processes.push(ospf);
+    cfg.routing_mut().ospf_processes.push(ospf);
 
     let mut isis = IsisProcess::new("");
     isis.net_address = IsisNetAddress::parse(net_hex);
     isis.level = IsisLevel::Level2;
-    cfg.routing.isis_processes.push(isis);
+    cfg.routing_mut().isis_processes.push(isis);
 
     let mut rip = RipProcess::new();
     rip.networks.extend(nets.iter().map(|n| v4_pfx(n)));
-    cfg.routing.rip_processes.push(rip);
+    cfg.routing_mut().rip_processes.push(rip);
 
     let mut bgp = BgpProcess::new(65001);
     bgp.router_id = Some(router_id);
@@ -357,7 +363,7 @@ fn add_multi_protocol_processes(
     }
     bgp.neighbors
         .insert(peer_ip, make_bgp_neighbor(peer_ip, 65001));
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
 }
 
 #[test]

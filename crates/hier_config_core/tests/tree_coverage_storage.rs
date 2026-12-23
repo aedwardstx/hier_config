@@ -1,3 +1,4 @@
+#![allow(clippy::assert_is_empty)]
 use hier_config_core::arena::{Arena, NodeId};
 use hier_config_core::models::Instance;
 use hier_config_core::tree::{Children, Node};

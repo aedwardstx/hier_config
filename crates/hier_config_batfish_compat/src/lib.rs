@@ -9,6 +9,7 @@
 //! bundles exported by `scripts/extract_batfish_specs.py`.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::assert_is_empty))]
 
 pub mod grammar_harness;
 pub mod loader;

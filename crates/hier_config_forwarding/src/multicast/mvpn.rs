@@ -1499,7 +1499,7 @@ mod tests {
     fn spmsi_acl_max_tunnels_egress_pmsi_iif_and_rr_retain_rt_audit() {
         let make_pe = |name: &str, lo: u8, rr_ip: IpAddr| {
             let mut pe = node(name, &[("Loopback0", p4(10, 0, 0, lo, 32))]);
-            pe.routing.bgp_processes.push(BgpProcess::new(65001));
+            pe.routing_mut().bgp_processes.push(BgpProcess::new(65001));
             pe.vrfs.insert(
                 "V1".into(),
                 vrf("V1", Some(&format!("65001:{lo}")), Some("65001:100")),

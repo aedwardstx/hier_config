@@ -1,7 +1,11 @@
 //! Consolidated integration test harness for `hier_config_dataplane`.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::assert_is_empty
+)]
 
 mod common;
 

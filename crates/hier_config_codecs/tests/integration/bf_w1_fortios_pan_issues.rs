@@ -384,7 +384,7 @@ fn issue_10219_panos_9_uuid_tokens_in_braces_format() {
     assert_eq!(rule.action, AclAction::Permit);
     assert!(rule.src_zones.contains("trust"));
     assert!(rule.dst_zones.contains("untrust"));
-    assert_eq!(rule.src_prefixes.len(), 1);
+    assert_eq!(rule.src_prefixes().len(), 1);
 
     assert_eq!(model.nat_rules().len(), 1);
     assert_eq!(model.nat_rules()[0].name, "snat-corp");
@@ -432,7 +432,7 @@ fn issue_8326_panos_adjacent_bracket_list_tokenization() {
     assert!(rule.src_zones.contains("trust"));
     assert!(rule.src_zones.contains("dmz"));
     assert!(rule.dst_zones.contains("untrust"));
-    assert_eq!(rule.src_prefixes.len(), 2);
+    assert_eq!(rule.src_prefixes().len(), 2);
     assert_eq!(rule.action, AclAction::Permit);
 }
 
@@ -710,7 +710,7 @@ set vsys vsys1 rulebase security rules allow-hybrid from [ trust ] to [ untrust 
 
     let model = parse_palo_alto_config(cfg);
     assert_eq!(model.zone_policies().len(), 1);
-    let src_pfxs = &model.zone_policies()[0].src_prefixes;
+    let src_pfxs = &model.zone_policies()[0].src_prefixes();
     assert_eq!(src_pfxs.len(), 3);
     // Local OVERRIDE_ME (10.20.0.99/32) shadows shared OVERRIDE_ME
     for pfx in ["10.20.0.1/32", "10.10.0.1/32", "10.20.0.99/32"] {

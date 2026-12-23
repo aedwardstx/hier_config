@@ -856,7 +856,7 @@ pub struct Trace {
 }
 
 /// Paired forward and stateful return-flow traces returned by
-/// [`TracerouteEngine::trace_bidirectional`].
+/// `TracerouteEngine::trace_bidirectional`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BidirectionalTraceResult {
     /// Forward packet header.
@@ -935,7 +935,7 @@ pub enum ReturnSessionOutcome {
     AsymmetricFirewallDrop,
 }
 
-/// Summary of stateful return-path verification on a [`crate::traceroute::BidirectionalTraceResult`].
+/// Summary of stateful return-path verification on a `crate::traceroute::BidirectionalTraceResult`.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]

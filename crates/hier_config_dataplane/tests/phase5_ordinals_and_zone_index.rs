@@ -122,12 +122,18 @@ fn zone_policy_index_cached_parity_and_memory_stats() {
     let mut wildcard_rule = ZonePolicyRule::new("allow-tcp-443", AclAction::Permit);
     wildcard_rule.src_zones.insert("trust".to_string());
     wildcard_rule.dst_zones.insert("any".to_string());
-    wildcard_rule.ip_protocols.push(IpProtocol::Tcp);
-    wildcard_rule.dst_ports.push(PortRange::single(443));
+    wildcard_rule
+        .extras_mut()
+        .ip_protocols
+        .push(IpProtocol::Tcp);
+    wildcard_rule
+        .extras_mut()
+        .dst_ports
+        .push(PortRange::single(443));
     wildcard_rule.stateful = true;
     sec.zone_policies.push(Arc::new(wildcard_rule));
 
-    cfg.security = Some(Box::new(sec));
+    cfg.security = Some(Box::new(sec).into());
 
     let snap = with_dev(NetworkSnapshot::new(), "fw1", cfg);
     let dp = Dataplane::from_snapshot(&snap);
@@ -199,15 +205,15 @@ fn lookup_lpm_route_provenance_prefers_specific_prefix_without_unpacking_ribs() 
             Some("2001:db8:12::1/64"),
         ),
     );
-    r1.routing.static_routes.push(static_ip(
+    r1.routing_mut().static_routes.push(static_ip(
         IpPrefix::V4("0.0.0.0/0".parse().expect("v4")),
         IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
     ));
-    r1.routing.static_routes.push(static_ip(
+    r1.routing_mut().static_routes.push(static_ip(
         IpPrefix::V6("::/0".parse().expect("v6")),
         IpAddr::V6("2001:db8:12::2".parse().expect("v6")),
     ));
-    r1.routing.static_routes.push(static_ip(
+    r1.routing_mut().static_routes.push(static_ip(
         IpPrefix::V6("2001:db8:50::/64".parse().expect("v6")),
         IpAddr::V6("2001:db8:12::2".parse().expect("v6")),
     ));
@@ -218,7 +224,7 @@ fn lookup_lpm_route_provenance_prefers_specific_prefix_without_unpacking_ribs() 
         prefix: "10.0.12.0/30".parse().expect("v4"),
         area: 0,
     });
-    r1.routing.ospf_processes.push(ospf1);
+    r1.routing_mut().ospf_processes.push(ospf1);
 
     let mut r2 = NeutralConfig::new();
     r2.interfaces.insert(
@@ -247,7 +253,7 @@ fn lookup_lpm_route_provenance_prefers_specific_prefix_without_unpacking_ribs() 
         prefix: "10.50.0.0/24".parse().expect("v4"),
         area: 0,
     });
-    r2.routing.ospf_processes.push(ospf2);
+    r2.routing_mut().ospf_processes.push(ospf2);
 
     let snap = with_dev(with_dev(NetworkSnapshot::new(), "r1", r1), "r2", r2);
     let dp = Dataplane::from_snapshot(&snap);
@@ -303,7 +309,7 @@ fn transmitted_steps_populate_next_hop_iface_and_loop_and_failure_mask_work() {
         "GigabitEthernet0/0".to_string(),
         make_iface("GigabitEthernet0/0", Some("10.0.12.1/30"), None),
     );
-    r1.routing.static_routes.push(static_ip(
+    r1.routing_mut().static_routes.push(static_ip(
         IpPrefix::V4("10.99.0.0/24".parse().expect("v4")),
         IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
     ));
@@ -372,7 +378,7 @@ fn compact_visit_key_detects_forwarding_loop() {
         "GigabitEthernet0/0".to_string(),
         make_iface("GigabitEthernet0/0", Some("10.0.12.1/30"), None),
     );
-    r1.routing.static_routes.push(static_ip(
+    r1.routing_mut().static_routes.push(static_ip(
         IpPrefix::V4("192.0.2.0/24".parse().expect("v4")),
         IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
     ));
@@ -382,7 +388,7 @@ fn compact_visit_key_detects_forwarding_loop() {
         "GigabitEthernet0/0".to_string(),
         make_iface("GigabitEthernet0/0", Some("10.0.12.2/30"), None),
     );
-    r2.routing.static_routes.push(static_ip(
+    r2.routing_mut().static_routes.push(static_ip(
         IpPrefix::V4("192.0.2.0/24".parse().expect("v4")),
         IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)),
     ));

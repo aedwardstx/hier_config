@@ -135,7 +135,7 @@ fn multi_epoch_fvrf_ipsec_tunnel_over_underlay_ebgp_converges_overlay_ospf_eigrp
         bgp_wan.router_id = Some(rid);
         bgp_wan.redistribute_connected = true;
         add_bgp_peer(&mut bgp_wan, isp_ip, 65000);
-        cfg.routing.bgp_processes.push(bgp_wan);
+        cfg.routing_mut().bgp_processes.push(bgp_wan);
 
         // Overlay OSPF in VRF CORP over Tunnel0 + Loopback10
         let mut ospf = OspfProcess::new("10");
@@ -151,7 +151,7 @@ fn multi_epoch_fvrf_ipsec_tunnel_over_underlay_ebgp_converges_overlay_ospf_eigrp
         );
         ospf.interface_areas.insert("Tunnel0".into(), 0);
         ospf.interface_areas.insert("Loopback10".into(), 0);
-        cfg.routing.ospf_processes.push(ospf);
+        cfg.routing_mut().ospf_processes.push(ospf);
 
         // Overlay EIGRP in VRF CORP over Tunnel0 + Loopback20
         let mut eigrp = EigrpProcess::new(100);
@@ -160,7 +160,7 @@ fn multi_epoch_fvrf_ipsec_tunnel_over_underlay_ebgp_converges_overlay_ospf_eigrp
             .networks
             .push(EigrpNetwork::new(v4_pfx("172.16.0.0/30")));
         eigrp.networks.push(EigrpNetwork::new(v4_pfx(lo20)));
-        cfg.routing.eigrp_processes.push(eigrp);
+        cfg.routing_mut().eigrp_processes.push(eigrp);
 
         // Overlay iBGP in VRF CORP riding Tunnel0
         let mut bgp_corp = BgpProcess::new(65500);
@@ -168,7 +168,7 @@ fn multi_epoch_fvrf_ipsec_tunnel_over_underlay_ebgp_converges_overlay_ospf_eigrp
         bgp_corp.router_id = Some(rid);
         bgp_corp.networks.push(ip_pfx(lo10));
         add_bgp_peer(&mut bgp_corp, peer_tun_ip, 65500);
-        cfg.routing.bgp_processes.push(bgp_corp);
+        cfg.routing_mut().bgp_processes.push(bgp_corp);
 
         dev_with_ext(cfg, &[], &[("Tunnel0", "fvrf", "WAN")])
     };
@@ -188,7 +188,7 @@ fn multi_epoch_fvrf_ipsec_tunnel_over_underlay_ebgp_converges_overlay_ospf_eigrp
     isp_bgp.redistribute_connected = true;
     add_bgp_peer(&mut isp_bgp, "203.0.113.2", 65101);
     add_bgp_peer(&mut isp_bgp, "198.51.100.2", 65102);
-    isp.routing.bgp_processes.push(isp_bgp);
+    isp.routing_mut().bgp_processes.push(isp_bgp);
 
     let l1 = Layer1Topology::new()
         .with_bidirectional_edge(
@@ -311,7 +311,7 @@ fn tunnel_recursive_routing_loop_locks_down_without_oscillation() {
             peer_eth.parse().unwrap(),
         );
         sr.admin_distance = Some(250);
-        cfg.routing.static_routes.push(sr);
+        cfg.routing_mut().static_routes.push(sr);
 
         let mut ospf = OspfProcess::new("1");
         ospf.router_id = Some(Ipv4Addr::new(10, 0, 0, rid));
@@ -325,7 +325,7 @@ fn tunnel_recursive_routing_loop_locks_down_without_oscillation() {
         );
         ospf.interface_areas.insert("Tunnel0".into(), 0);
         ospf.interface_areas.insert("Loopback0".into(), 0);
-        cfg.routing.ospf_processes.push(ospf);
+        cfg.routing_mut().ospf_processes.push(ospf);
 
         dev_with_ext(cfg, &[], &[])
     };
@@ -405,7 +405,7 @@ fn strict_bgp_obstructions_acl_copp_ttl_gtsm_nat_passive_bfd_and_local_egress_by
         r1.interfaces.insert("Ethernet1".into(), r1_eth);
         r1.interfaces
             .insert("Loopback0".into(), make_iface("Loopback0", &["1.1.1.1/32"]));
-        r1.routing.static_routes.push(static_ip_addr(
+        r1.routing_mut().static_routes.push(static_ip_addr(
             DEFAULT_VRF,
             "2.2.2.2/32",
             "10.0.12.2".parse().unwrap(),
@@ -416,7 +416,7 @@ fn strict_bgp_obstructions_acl_copp_ttl_gtsm_nat_passive_bfd_and_local_egress_by
         let n1 = add_bgp_peer(&mut b1, "2.2.2.2", 65002);
         n1.update_source = Some("Loopback0".into());
         n1.ebgp_multihop = Some(r1_mh);
-        r1.routing.bgp_processes.push(b1);
+        r1.routing_mut().bgp_processes.push(b1);
 
         let mut mid = NeutralConfig::new();
         mid.interfaces.insert(
@@ -428,9 +428,11 @@ fn strict_bgp_obstructions_acl_copp_ttl_gtsm_nat_passive_bfd_and_local_egress_by
             make_iface("Ethernet2", &["10.0.23.1/30"]),
         );
         for (pfx, nh) in [("1.1.1.1/32", "10.0.12.1"), ("2.2.2.2/32", "10.0.23.2")] {
-            mid.routing
-                .static_routes
-                .push(static_ip_addr(DEFAULT_VRF, pfx, nh.parse().unwrap()));
+            mid.routing_mut().static_routes.push(static_ip_addr(
+                DEFAULT_VRF,
+                pfx,
+                nh.parse().unwrap(),
+            ));
         }
         if mid_snat {
             mid.security_mut().nat_rules.push(NatRule {
@@ -469,7 +471,7 @@ fn strict_bgp_obstructions_acl_copp_ttl_gtsm_nat_passive_bfd_and_local_egress_by
             "Loopback1".into(),
             make_iface("Loopback1", &["10.200.2.1/24"]),
         );
-        r2.routing.static_routes.push(static_ip_addr(
+        r2.routing_mut().static_routes.push(static_ip_addr(
             DEFAULT_VRF,
             "1.1.1.1/32",
             "10.0.23.1".parse().unwrap(),
@@ -480,7 +482,7 @@ fn strict_bgp_obstructions_acl_copp_ttl_gtsm_nat_passive_bfd_and_local_egress_by
         let n2 = add_bgp_peer(&mut b2, "1.1.1.1", 65001);
         n2.update_source = Some("Loopback0".into());
         n2.ebgp_multihop = Some(r2_mh);
-        r2.routing.bgp_processes.push(b2);
+        r2.routing_mut().bgp_processes.push(b2);
 
         let snap = NetworkSnapshot::new()
             .with_device("r1", dev_with_ext(r1, r1_ext, &[]))
@@ -653,7 +655,7 @@ fn igp_vxlan_and_fhrp_obstructions_isis_mtu_vxlan_blocked_and_fhrp_split_brain()
         let mut proc = IsisProcess::new("CORE");
         proc.net_address = Some(IsisNetAddress::parse(net).expect("valid ISO NET"));
         proc.level = IsisLevel::Level2;
-        cfg.routing.isis_processes.push(proc);
+        cfg.routing_mut().isis_processes.push(proc);
         let kv: &[(&str, &str, &str)] = if pad_off {
             &[("Ethernet1", "isis_hello_padding", "false")]
         } else {
@@ -744,7 +746,7 @@ fn igp_vxlan_and_fhrp_obstructions_isis_mtu_vxlan_blocked_and_fhrp_split_brain()
         let mut t_if = make_iface("Vlan100", &[tenant_sub]);
         t_if.l3_mut().vrf = Some("TENANT".into());
         cfg.interfaces.insert("Vlan100".into(), t_if);
-        cfg.routing.static_routes.push(static_ip_addr(
+        cfg.routing_mut().static_routes.push(static_ip_addr(
             DEFAULT_VRF,
             peer_lo,
             peer_eth.parse().unwrap(),
@@ -877,7 +879,7 @@ fn mpls_l3vpn_broken_lsp_transit_l3_acl_bypass_and_label_stack_mtu() {
                 ospf.interface_areas.insert(ifn.into(), 0);
                 cfg.interfaces.insert(ifn.into(), iface);
             }
-            cfg.routing.ospf_processes.push(ospf);
+            cfg.routing_mut().ospf_processes.push(ospf);
             cfg.mpls_mut().ldp = Some(LdpConfig {
                 router_id: Some(rid),
                 explicit_null: true,
@@ -915,12 +917,12 @@ fn mpls_l3vpn_broken_lsp_transit_l3_acl_bypass_and_label_stack_mtu() {
             bgp_def.router_id = Some(Ipv4Addr::new(10, 255, 0, lo_oct));
             let n = add_bgp_peer(&mut bgp_def, peer_lo, 65000);
             n.update_source = Some("Loopback0".into());
-            pe.routing.bgp_processes.push(bgp_def);
+            pe.routing_mut().bgp_processes.push(bgp_def);
 
             let mut bgp_vrf = BgpProcess::new(65000);
             bgp_vrf.vrf = "CORP".into();
             bgp_vrf.redistribute_connected = true;
-            pe.routing.bgp_processes.push(bgp_vrf);
+            pe.routing_mut().bgp_processes.push(bgp_vrf);
         }
 
         let mut p1 = mk_rtr(
@@ -1171,7 +1173,7 @@ fn ipv6_link_local_nat64_stateful_return_pmtud_and_nd_verification() {
         "eth0".into(),
         make_iface_dual("eth0", &[], &["2001:db8:c::10/64"]),
     );
-    cl.routing.static_routes.push(static_ip_addr(
+    cl.routing_mut().static_routes.push(static_ip_addr(
         DEFAULT_VRF,
         "64:ff9b::/96",
         "2001:db8:c::1".parse().unwrap(),
@@ -1185,7 +1187,7 @@ fn ipv6_link_local_nat64_stateful_return_pmtud_and_nd_verification() {
     nat64_gw
         .interfaces
         .insert("eth_v4".into(), make_iface("eth_v4", &["198.51.100.1/24"]));
-    nat64_gw.routing.static_routes.push(static_ip_addr(
+    nat64_gw.routing_mut().static_routes.push(static_ip_addr(
         DEFAULT_VRF,
         "203.0.113.0/24",
         "198.51.100.2".parse().unwrap(),
@@ -1213,7 +1215,7 @@ fn ipv6_link_local_nat64_stateful_return_pmtud_and_nd_verification() {
         .insert("eth0".into(), make_iface("eth0", &["198.51.100.2/24"]));
     srv4.interfaces
         .insert("lo0".into(), make_iface("lo0", &["203.0.113.10/32"]));
-    srv4.routing.static_routes.push(static_ip_addr(
+    srv4.routing_mut().static_routes.push(static_ip_addr(
         DEFAULT_VRF,
         "0.0.0.0/0",
         "198.51.100.1".parse().unwrap(),
@@ -1268,7 +1270,7 @@ fn stateful_ha_sync_vs_asymmetric_firewall_drop_l7_conditional_failure_overlay_a
         client
             .interfaces
             .insert("eth2".into(), make_iface("eth2", &["10.1.2.2/30"]));
-        client.routing.static_routes.push(static_ip_addr(
+        client.routing_mut().static_routes.push(static_ip_addr(
             DEFAULT_VRF,
             "10.2.0.0/16",
             "10.1.1.1".parse().unwrap(),
@@ -1297,7 +1299,7 @@ fn stateful_ha_sync_vs_asymmetric_firewall_drop_l7_conditional_failure_overlay_a
             rule.applications.insert("ms-teams");
             fw.security_mut().zone_policies.push(Arc::new(rule));
             for (pfx, nh) in [("10.1.0.0/16", in_peer), ("10.2.0.0/16", out_peer)] {
-                fw.routing.static_routes.push(static_ip_addr(
+                fw.routing_mut().static_routes.push(static_ip_addr(
                     DEFAULT_VRF,
                     pfx,
                     nh.parse().unwrap(),
@@ -1318,7 +1320,7 @@ fn stateful_ha_sync_vs_asymmetric_firewall_drop_l7_conditional_failure_overlay_a
         server
             .interfaces
             .insert("eth2".into(), make_iface("eth2", &["10.2.2.2/30"]));
-        server.routing.static_routes.push(static_ip_addr(
+        server.routing_mut().static_routes.push(static_ip_addr(
             DEFAULT_VRF,
             "10.1.0.0/16",
             "10.2.2.1".parse().unwrap(),

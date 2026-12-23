@@ -397,7 +397,7 @@ fn ios_zbfw_and_srx_cover_pass_drop_and_address_books() {
     );
     let srx_ir = parse_device(Platform::JuniperJunos, srx_raw);
     assert_eq!(srx_ir.neutral.zone_policies().len(), 2);
-    assert_eq!(srx_ir.neutral.zone_policies()[0].src_prefixes.len(), 1);
+    assert_eq!(srx_ir.neutral.zone_policies()[0].src_prefixes().len(), 1);
     assert_eq!(srx_ir.neutral.zone_policies()[1].action, AclAction::Deny);
     let srx_relowered = parse_device(
         Platform::JuniperJunos,
@@ -483,14 +483,16 @@ fn unsynced_ecmp_firewalls_do_not_leak_sessions_across_branches() {
             ("eth2", "10.1.2.1/30"),
         ],
     );
-    edge_l
-        .routing
-        .static_routes
-        .push(static_ip(DEFAULT_VRF, "10.0.9.0/24", v4a(10, 1, 1, 2)));
-    edge_l
-        .routing
-        .static_routes
-        .push(static_ip(DEFAULT_VRF, "10.0.9.0/24", v4a(10, 1, 2, 2)));
+    edge_l.routing_mut().static_routes.push(static_ip(
+        DEFAULT_VRF,
+        "10.0.9.0/24",
+        v4a(10, 1, 1, 2),
+    ));
+    edge_l.routing_mut().static_routes.push(static_ip(
+        DEFAULT_VRF,
+        "10.0.9.0/24",
+        v4a(10, 1, 2, 2),
+    ));
 
     let make_unsynced_fw =
         |name: &str, left_ip: &str, right_ip: &str, left_gw: Ipv4Addr, right_gw: Ipv4Addr| {
@@ -510,10 +512,10 @@ fn unsynced_ecmp_firewalls_do_not_leak_sessions_across_branches() {
                     .with_dst_port(PortRange::single(443))
                     .with_stateful(true),
             ));
-            fw.routing
+            fw.routing_mut()
                 .static_routes
                 .push(static_ip(DEFAULT_VRF, "10.0.9.0/24", right_gw));
-            fw.routing
+            fw.routing_mut()
                 .static_routes
                 .push(static_ip(DEFAULT_VRF, "10.0.0.0/24", left_gw));
             fw
@@ -542,14 +544,16 @@ fn unsynced_ecmp_firewalls_do_not_leak_sessions_across_branches() {
             ("eth2", "10.2.2.2/30"),
         ],
     );
-    edge_r
-        .routing
-        .static_routes
-        .push(static_ip(DEFAULT_VRF, "10.0.0.0/24", v4a(10, 2, 1, 1)));
-    edge_r
-        .routing
-        .static_routes
-        .push(static_ip(DEFAULT_VRF, "10.0.0.0/24", v4a(10, 2, 2, 1)));
+    edge_r.routing_mut().static_routes.push(static_ip(
+        DEFAULT_VRF,
+        "10.0.0.0/24",
+        v4a(10, 2, 1, 1),
+    ));
+    edge_r.routing_mut().static_routes.push(static_ip(
+        DEFAULT_VRF,
+        "10.0.0.0/24",
+        v4a(10, 2, 2, 1),
+    ));
 
     let snap = NetworkSnapshot::new()
         .with_device("edge_l", from_model(edge_l))
@@ -846,11 +850,13 @@ fn inline_nfv_rewrite_dscp_propagates_to_downstream_acl() {
     use hier_config_topology::{Layer1Topology, NodeInterface};
 
     let mut r1 = model_with_ifaces("r1", &[("eth0", "192.0.2.1/24")]);
-    r1.routing.static_routes.push(crate::common::static_ip(
-        DEFAULT_VRF,
-        "198.51.100.0/24",
-        v4a(192, 0, 2, 2),
-    ));
+    r1.routing_mut()
+        .static_routes
+        .push(crate::common::static_ip(
+            DEFAULT_VRF,
+            "198.51.100.0/24",
+            v4a(192, 0, 2, 2),
+        ));
 
     let mut fw = model_with_ifaces(
         "fw",
@@ -1188,7 +1194,7 @@ fn acl_resolutions_fqdn_ipv6_in_place_and_zone_lb_meta_threading() {
         &[("port1", "192.0.2.1/24"), ("port2", "198.51.100.1/24")],
     );
     let mut og = NetworkObjectGroup::new("API_FQDN");
-    og.fqdns.push("api.example.com".into());
+    og.extra_mut().fqdns.push("api.example.com".into());
     cfg.security_mut()
         .network_object_groups
         .insert("API_FQDN", Arc::new(og));
@@ -1286,7 +1292,10 @@ fn acl_resolutions_fqdn_ipv6_in_place_and_zone_lb_meta_threading() {
     let mut zrule = ZonePolicyRule::new("allow-api-acl", AclAction::Permit)
         .with_src_zone("trust")
         .with_dst_zone("untrust");
-    zrule.match_ipv4_acls.push("ALLOW_API_V4".into());
+    zrule
+        .extras_mut()
+        .match_ipv4_acls
+        .push("ALLOW_API_V4".into());
     cfg.security_mut().zone_policies.push(Arc::new(zrule));
     let (dec_ok, _) = evaluate_zone_pair_full_with_meta(
         None,

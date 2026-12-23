@@ -153,7 +153,7 @@ pub struct OspfRedistributePolicy {
 }
 
 /// Returns the canonical lookup key for [`OspfAdvancedConfig`] in
-/// [`crate::schema::NeutralConfig::ospf_advanced`].
+/// `crate::schema::NeutralConfig::ospf_advanced`.
 #[must_use]
 pub fn ospf_advanced_key(vrf: &str, process_id: &str) -> String {
     format!("{vrf}:{process_id}")

@@ -106,9 +106,9 @@ end
             .any(|l| l.contains("firewall address") || l.contains("firewall addrgrp"))
     );
     assert_eqs!(
-        net_group(m, "CORP_LAN").prefixes => vec![v4_pfx("10.10.0.0/24")];
-        net_group(m, "DMZ_RANGE").prefixes => vec![v4_pfx("192.0.2.10/31"), v4_pfx("192.0.2.12/31")];
-        net_group(m, "INTERNAL_GROUPS").nested_groups => strs(&["CORP_LAN", "DMZ_RANGE"]);
+        net_group(m, "CORP_LAN").prefixes_vec() => vec![v4_pfx("10.10.0.0/24")];
+        net_group(m, "DMZ_RANGE").prefixes_vec() => vec![v4_pfx("192.0.2.10/31"), v4_pfx("192.0.2.12/31")];
+        net_group(m, "INTERNAL_GROUPS").nested_groups() => strs(&["CORP_LAN", "DMZ_RANGE"]);
     );
 }
 

@@ -1,5 +1,5 @@
 //! Google Cloud Platform (GCP) VPC networking model lowering into
-//! [`NeutralDeviceConfig`] & [`NetworkSnapshot`].
+//! `NeutralDeviceConfig` & [`NetworkSnapshot`].
 //!
 //! Lowers GCP VPC `Networks`, `Subnetworks` (including secondary ranges),
 //! `Firewalls` (priority-ordered ingress/egress allow/deny rules with CIDR and
@@ -9,7 +9,7 @@
 //! route export/import), `Cloud Routers` (BGP peers + Cloud NAT SNAT),
 //! `Cloud VPN Tunnels`, `Forwarding Rules` (Cloud Load Balancing VIPs), and
 //! Compute Engine `Instances` into vendor-neutral IR devices and
-//! [`HostEndpoint`]s.
+//! `HostEndpoint`s.
 //!
 //! Resource references accept either short names (e.g. `"vpc-prod"`) or full
 //! `gcloud` / Compute Engine REST URLs (e.g.
@@ -343,7 +343,7 @@ fn short_name(raw: &str) -> &str {
 }
 
 /// Lowers a [`GcpSnapshot`] into vendor-neutral VPC routers, Cloud Routers,
-/// VPN/Internet gateways, Load Balancers, and Compute Engine [`HostEndpoint`]s
+/// VPN/Internet gateways, Load Balancers, and Compute Engine `HostEndpoint`s
 /// inside `snapshot`.
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot) {

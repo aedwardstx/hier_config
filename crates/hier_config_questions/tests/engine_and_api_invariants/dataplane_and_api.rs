@@ -462,10 +462,10 @@ pub(super) fn run_dataplane_fib_arena_bdd_invariants_check() {
         .with_ip_protocol(IpProtocol::Tcp)
         .with_dst_port(PortRange::single(443))
         .with_stateful(true);
-    allow_rule.src_prefixes = vec![pfx("10.1.0.0/16")];
-    allow_rule.dst_prefixes = vec![pfx("198.51.100.0/24")];
+    allow_rule.extras_mut().src_prefixes = vec![pfx("10.1.0.0/16")];
+    allow_rule.extras_mut().dst_prefixes = vec![pfx("198.51.100.0/24")];
     allow_rule.applications = SharedStrSet::from_iter(["web-apps".to_string()]);
-    allow_rule.webfilter_profile = Some("corp-wf".into());
+    allow_rule.extras_mut().webfilter_profile = Some("corp-wf".into());
     let wild_deny_rule = ZonePolicyRule::new("wild-deny", AclAction::Deny).with_stateful(false);
     let negated_rule = ZonePolicyRule {
         name: "negated-test".into(),
@@ -1720,8 +1720,8 @@ router bgp 65001\n  bgp router-id 10.0.0.1\n  neighbor 10.0.0.2 remote-as 65002\
     let mut fps = hier_config_topology::FleetPolicyStore::new();
     let mut dev_fp = NeutralConfig::new();
     let mut ng = hier_config_ir::NetworkObjectGroup::new("CORP_NETS");
-    ng.prefixes.push(v4_str("10.0.0.0/24"));
-    ng.ipv6_prefixes.push(v6_str("2001:db8::/32"));
+    ng.push_prefix(v4_str("10.0.0.0/24"));
+    ng.extra_mut().ipv6_prefixes.push(v6_str("2001:db8::/32"));
     dev_fp
         .security_mut()
         .network_object_groups
@@ -2078,23 +2078,26 @@ fn test_neutral_v2_merge_diff_builders_and_cohesion_invariants() {
         .protocols_mut()
         .fhrp_groups
         .push(fhrp(120, true, None, None));
-    ov_eth.services = Some(Box::new(InterfaceServicesConfig {
-        voice_vlan: Some(200),
-        poe_enabled: Some(true),
-        ip_redirects: Some(false),
-        ipv6_redirects: Some(false),
-        sflow_enabled: Some(true),
-        cdp_enabled: Some(true),
-        udld_mode: Some("aggressive".into()),
-        service_policy_in: Some("QOS_IN".into()),
-        service_policy_out: Some("QOS_OUT".into()),
-        qos_trust: Some("dscp".into()),
-        loop_protect_vlans: Some("10-20".into()),
-        switchport_description: Some("sw".into()),
-        lacp_fallback_mode: Some("individual".into()),
-        lacp_fallback_timeout: Some(90),
-        ..InterfaceServicesConfig::default()
-    }));
+    ov_eth.services = Some(
+        Box::new(InterfaceServicesConfig {
+            voice_vlan: Some(200),
+            poe_enabled: Some(true),
+            ip_redirects: Some(false),
+            ipv6_redirects: Some(false),
+            sflow_enabled: Some(true),
+            cdp_enabled: Some(true),
+            udld_mode: Some("aggressive".into()),
+            service_policy_in: Some("QOS_IN".into()),
+            service_policy_out: Some("QOS_OUT".into()),
+            qos_trust: Some("dscp".into()),
+            loop_protect_vlans: Some("10-20".into()),
+            switchport_description: Some("sw".into()),
+            lacp_fallback_mode: Some("individual".into()),
+            lacp_fallback_timeout: Some(90),
+            ..InterfaceServicesConfig::default()
+        })
+        .into(),
+    );
 
     let mut overlay = NeutralConfig::new()
         .with_interface(ov_eth)

@@ -37,7 +37,7 @@ fn fast_path_b_filter_free_multihop_ibgp_bfd_probes_udp_4784() {
         .insert("Loopback0".into(), mk_if("Loopback0", "10.0.0.1/32"));
     r1.interfaces
         .insert("Ethernet1".into(), mk_if("Ethernet1", "10.0.12.1/30"));
-    r1.routing
+    r1.routing_mut()
         .static_routes
         .push(mk_sr("10.0.0.3/32", "10.0.12.2"));
     let mut bgp1 = BgpProcess::new(65001);
@@ -45,17 +45,17 @@ fn fast_path_b_filter_free_multihop_ibgp_bfd_probes_udp_4784() {
     n1.remote_as = Some(65001);
     n1.update_source = Some("Loopback0".to_string());
     bgp1.neighbors.insert(n1.peer_ip, n1);
-    r1.routing.bgp_processes.push(bgp1);
+    r1.routing_mut().bgp_processes.push(bgp1);
 
     let mut r2 = NeutralConfig::new();
     r2.interfaces
         .insert("Ethernet1".into(), mk_if("Ethernet1", "10.0.12.2/30"));
     r2.interfaces
         .insert("Ethernet2".into(), mk_if("Ethernet2", "10.0.23.1/30"));
-    r2.routing
+    r2.routing_mut()
         .static_routes
         .push(mk_sr("10.0.0.1/32", "10.0.12.1"));
-    r2.routing
+    r2.routing_mut()
         .static_routes
         .push(mk_sr("10.0.0.3/32", "10.0.23.2"));
 
@@ -64,7 +64,7 @@ fn fast_path_b_filter_free_multihop_ibgp_bfd_probes_udp_4784() {
         .insert("Loopback0".into(), mk_if("Loopback0", "10.0.0.3/32"));
     r3.interfaces
         .insert("Ethernet1".into(), mk_if("Ethernet1", "10.0.23.2/30"));
-    r3.routing
+    r3.routing_mut()
         .static_routes
         .push(mk_sr("10.0.0.1/32", "10.0.23.1"));
     let mut bgp3 = BgpProcess::new(65001);
@@ -72,7 +72,7 @@ fn fast_path_b_filter_free_multihop_ibgp_bfd_probes_udp_4784() {
     n3.remote_as = Some(65001);
     n3.update_source = Some("Loopback0".to_string());
     bgp3.neighbors.insert(n3.peer_ip, n3);
-    r3.routing.bgp_processes.push(bgp3);
+    r3.routing_mut().bgp_processes.push(bgp3);
 
     let mut r1_dev = NeutralDeviceConfig::new(r1, ResidualConfig::default());
     r1_dev

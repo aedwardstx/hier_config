@@ -1058,18 +1058,12 @@ fn run_acl_scale_once() -> Result<RunOutcome, String> {
                     .map_err(|e| e.to_string())
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(NetworkObjectGroup {
-            name: name.to_owned(),
-            prefixes,
-            ipv6_prefixes: Vec::new(),
-            fqdns: Vec::new(),
-            nested_groups: Vec::new(),
-        })
+        Ok(NetworkObjectGroup::new(name.to_owned()).with_prefixes(prefixes))
     };
     let src_og = build_og("SRC_1K", 0x0A01_0000)?;
     let dst_og = build_og("DST_1K", 0xAC10_0000)?;
     let service_group = ServiceObjectGroup {
-        name: "SVC_100".to_owned(),
+        name: "SVC_100".to_owned().into(),
         entries: (0..100u16)
             .map(|p| ServiceObjectEntry {
                 protocol: IpProtocol::Tcp,

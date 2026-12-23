@@ -4,6 +4,7 @@
 //! so view behavior is tested independently of vendor post-load normalization.
 //! Expectations follow the Python views at upstream/next@0866dc2; total native
 //! fallbacks (None/empty rather than Python exceptions) are tested separately.
+#![allow(clippy::assert_is_empty)]
 
 use std::net::Ipv4Addr;
 

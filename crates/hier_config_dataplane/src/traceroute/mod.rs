@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-pub use hier_config_ir::UrpfMode;
 use hier_config_ir::firewall::InterfaceFilterContext;
 use hier_config_ir::{
     AclAction, DEFAULT_VRF, IpAccessList, Ipv6AccessList, NatDirection, TcDirection,

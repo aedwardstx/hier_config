@@ -239,7 +239,7 @@ pub struct SessionCheckpoint {
     nat64: usize,
 }
 
-/// Table of active stateful firewall sessions across devices in a [`crate::Dataplane`].
+/// Table of active stateful firewall sessions across devices in a `crate::Dataplane`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallSessionTable {
     entries: Vec<FirewallSessionEntry>,
@@ -2812,7 +2812,7 @@ mod tests {
         cfg.security_mut().zone_policies.push(Arc::new(rule));
     }
 
-    fn tu_rule(name: impl Into<String>, action: AclAction) -> ZonePolicyRule {
+    fn tu_rule(name: &str, action: AclAction) -> ZonePolicyRule {
         ZonePolicyRule::new(name, action)
             .with_src_zone("TRUST")
             .with_dst_zone("UNTRUST")
@@ -2896,13 +2896,10 @@ mod tests {
         let mut cfg = NeutralConfig::new();
         cfg.security_mut().network_object_groups.insert(
             "CORP_NET".to_string(),
-            Arc::new(hier_config_ir::NetworkObjectGroup {
-                name: "CORP_NET".to_string(),
-                prefixes: vec!["10.0.0.0/16".parse().expect("prefix")],
-                ipv6_prefixes: Vec::new(),
-                fqdns: Vec::new(),
-                nested_groups: Vec::new(),
-            }),
+            Arc::new(
+                hier_config_ir::NetworkObjectGroup::new("CORP_NET".to_string())
+                    .with_prefixes(vec!["10.0.0.0/16".parse().expect("prefix")]),
+            ),
         );
         // Rule 0: disabled permit-any (must NOT shadow later rules)
         push_rule(
@@ -3006,7 +3003,7 @@ mod tests {
         for i in 0..8u8 {
             push_rule(
                 &mut cfg,
-                tu_rule(format!("dummy-{i}"), AclAction::Deny).with_src_prefix(
+                tu_rule(&format!("dummy-{i}"), AclAction::Deny).with_src_prefix(
                     format!("203.0.113.{}/32", i + 1)
                         .parse()
                         .expect("dummy prefix"),

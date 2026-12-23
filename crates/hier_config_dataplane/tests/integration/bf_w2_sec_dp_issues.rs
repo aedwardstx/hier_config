@@ -171,7 +171,7 @@ fn issue_8078_strict_and_loose_urpf_concrete_and_symbolic() {
             ("Loopback0", "192.0.2.1/32"),
         ],
     );
-    r1.routing.static_routes.extend([
+    r1.routing_mut().static_routes.extend([
         static_iface(DEFAULT_VRF, "172.16.1.0/24", "eth1"),
         static_discard(DEFAULT_VRF, "203.0.113.0/24"),
     ]);
@@ -683,7 +683,7 @@ fn issue_2292_omitted_src_ip_selects_egress_interface_or_loopback() {
         "GigabitEthernet0/2".to_string(),
         NeutralInterface::new("GigabitEthernet0/2"),
     );
-    r1.routing.static_routes.extend([
+    r1.routing_mut().static_routes.extend([
         static_iface(DEFAULT_VRF, "198.51.100.0/24", "GigabitEthernet0/1"),
         static_iface(DEFAULT_VRF, "203.0.113.0/24", "GigabitEthernet0/2"),
     ]);
@@ -724,7 +724,7 @@ fn issue_2837_junos_custom_application_and_application_set_concrete_and_symbolic
         fw.security_mut().service_object_groups.insert(
             name.to_string(),
             Arc::new(ServiceObjectGroup {
-                name: name.to_string(),
+                name: name.to_string().into(),
                 entries: vec![ServiceObjectEntry {
                     protocol,
                     dst_ports: vec![PortRange::single(port)],

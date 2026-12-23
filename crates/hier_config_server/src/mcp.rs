@@ -1,6 +1,6 @@
 //! Layered Model Context Protocol (MCP) surface over Streamable HTTP (`POST /mcp`)
 //! and local IDE `stdio` (`hier-config-server mcp-stdio`), sharing the exact same
-//! [`ApplicationService`], [`Principal`] capability gate, and [`SnapshotRegistry`].
+//! [`ApplicationService`], [`Principal`] capability gate, and `SnapshotRegistry`.
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};

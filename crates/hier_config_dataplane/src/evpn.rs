@@ -509,7 +509,7 @@ mod tests {
             add_v4_if(&mut cfg, "Ethernet1/1", None, underlay_ip);
             add_v4_if(&mut cfg, "Ethernet1/2", Some("tenant"), tenant_ip);
 
-            cfg.routing.static_routes.push(StaticRoute {
+            cfg.routing_mut().static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.into(),
                 prefix: remote_vtep.parse().expect("remote vtep"),
                 next_hop: StaticRouteNextHop::Ip {
@@ -531,7 +531,7 @@ mod tests {
             let mut bgp = BgpProcess::new(65000);
             bgp.vrf = "tenant".into();
             bgp.redistribute_connected = redistribute_connected;
-            cfg.routing.bgp_processes.push(bgp);
+            cfg.routing_mut().bgp_processes.push(bgp);
 
             cfg
         };

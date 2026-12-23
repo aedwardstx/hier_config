@@ -157,7 +157,7 @@ hier_config_compliance = { path = "crates/hier_config_compliance" }
 hier_config_questions = { path = "crates/hier_config_questions" }
 hier_config_viz = { path = "crates/hier_config_viz" }
 hier_config_runtime = { path = "crates/hier_config_runtime" }
-hier_config_server = { path = "crates/hier_config_server" }
+hier_config_server = { path = "crates/hier_config_server", default-features = false }
 regex = "1.11"
 fancy-regex = "0.14"
 rustc-hash = "2.1"

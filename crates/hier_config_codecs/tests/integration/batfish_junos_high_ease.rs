@@ -47,7 +47,7 @@ set security policies global policy GLOBAL_WEB then log session-init
     );
     assert_eqs!(
         pols.len() => 2; zr.action => AclAction::Permit; gr.action => AclAction::Permit;
-        gr.dst_prefixes => vec![ip_pfx("10.10.0.0/24")];
+        gr.dst_prefixes() => vec![ip_pfx("10.10.0.0/24")];
     );
 }
 
@@ -71,8 +71,8 @@ set security policies from-zone trust to-zone untrust policy EXCLUDE_RULE then p
         .find(|r| r.name == "EXCLUDE_RULE")
         .expect("policy EXCLUDE_RULE");
     assert_eq!(rule.action, AclAction::Permit);
-    assert_eq!(rule.src_prefixes, vec![ip_pfx("10.0.0.0/8")]);
-    assert_eq!(rule.dst_prefixes, vec![ip_pfx("203.0.113.0/24")]);
+    assert_eq!(rule.src_prefixes(), vec![ip_pfx("10.0.0.0/8")]);
+    assert_eq!(rule.dst_prefixes(), vec![ip_pfx("203.0.113.0/24")]);
 
     // Address-excluded lines are preserved losslessly in residual until IR negation fields land.
     assert_render_lines_contain(

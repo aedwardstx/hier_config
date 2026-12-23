@@ -1288,7 +1288,7 @@ pub(super) fn apply_external_bgp_import_filters(
 
 /// Collects explicit neighbors plus dynamically matched peers from `bgp.dynamic_peer_ranges`.
 /// Returns `true` when `ann` is provably ignored/rejected on `snapshot` by
-/// [`collect_external_bgp_announcements`] without altering any device's BGP Loc-RIB.
+/// `collect_external_bgp_announcements` without altering any device's BGP Loc-RIB.
 pub fn external_bgp_announcement_is_noop(
     snapshot: &NetworkSnapshot,
     ann: &hier_config_topology::ExternalBgpAnnouncement,

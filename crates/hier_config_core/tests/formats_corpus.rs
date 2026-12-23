@@ -311,11 +311,7 @@ fn json_cases_match_recorded_expectations() {
         let case = parse_key(key);
         let driver = Driver::for_platform(case.platform);
         let keys = keys_slice(case.list_keys.as_ref());
-        let parsed = from_json(
-            driver.clone(),
-            source_of(&corpus, "json", key, "config"),
-            keys,
-        );
+        let parsed = from_json(driver, source_of(&corpus, "json", key, "config"), keys);
 
         assert_outcome(
             key,
@@ -346,11 +342,7 @@ fn xml_cases_match_recorded_expectations() {
         let case = parse_key(key);
         let driver = Driver::for_platform(case.platform);
         let keys = keys_slice(case.list_keys.as_ref());
-        let parsed = from_xml(
-            driver.clone(),
-            source_of(&corpus, "xml", key, "config"),
-            keys,
-        );
+        let parsed = from_xml(driver, source_of(&corpus, "xml", key, "config"), keys);
 
         assert_outcome(
             key,

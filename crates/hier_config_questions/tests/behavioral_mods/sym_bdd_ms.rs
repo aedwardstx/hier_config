@@ -400,33 +400,21 @@ fn b90_fdd_arena_object_groups_icmp_ipv6_and_to_bdd() {
 
     // Build NeutralConfig with network & service object-groups
     let mut cfg = NeutralConfig::new();
-    let net_og = NetworkObjectGroup {
-        name: "CORP_NETS".to_string(),
-        prefixes: vec![
-            IrIpv4Prefix::new(Ipv4Addr::new(10, 10, 0, 0), 16).expect("p"),
-            IrIpv4Prefix::new(Ipv4Addr::new(10, 20, 0, 0), 16).expect("p"),
-        ],
-        ipv6_prefixes: vec![],
-        fqdns: vec![],
-        nested_groups: vec![],
-    };
+    let net_og = NetworkObjectGroup::new("CORP_NETS".to_string()).with_prefixes(vec![
+        IrIpv4Prefix::new(Ipv4Addr::new(10, 10, 0, 0), 16).expect("p"),
+        IrIpv4Prefix::new(Ipv4Addr::new(10, 20, 0, 0), 16).expect("p"),
+    ]);
     cfg.security_mut()
         .network_object_groups
         .insert("CORP_NETS", net_og);
 
-    let empty_net_og = NetworkObjectGroup {
-        name: "EMPTY_NETS".to_string(),
-        prefixes: vec![],
-        ipv6_prefixes: vec![],
-        fqdns: vec![],
-        nested_groups: vec![],
-    };
+    let empty_net_og = NetworkObjectGroup::new("EMPTY_NETS".to_string());
     cfg.security_mut()
         .network_object_groups
         .insert("EMPTY_NETS", empty_net_og);
 
     let svc_og = ServiceObjectGroup {
-        name: "WEB_AND_ICMP".to_string(),
+        name: "WEB_AND_ICMP".to_string().into(),
         entries: vec![
             ServiceObjectEntry {
                 protocol: IpProtocol::Tcp,
@@ -464,7 +452,7 @@ fn b90_fdd_arena_object_groups_icmp_ipv6_and_to_bdd() {
         .insert("WEB_AND_ICMP", svc_og);
 
     let empty_svc_og = ServiceObjectGroup {
-        name: "EMPTY_SVC".to_string(),
+        name: "EMPTY_SVC".to_string().into(),
         entries: vec![],
         nested_groups: vec![],
     };
@@ -1868,8 +1856,8 @@ fn b90_symbolic_reachability_urpf_failure_diff_nat_zones_arp_and_ipv6() {
     let mut zrule = ZonePolicyRule::new("ALLOW_HTTPS", AclAction::Permit);
     zrule.src_zones.insert("TRUST".to_string());
     zrule.dst_zones.insert("UNTRUST".to_string());
-    zrule.ip_protocols.push(IpProtocol::Tcp);
-    zrule.dst_ports.push(IrPortRange::single(443));
+    zrule.extras_mut().ip_protocols.push(IpProtocol::Tcp);
+    zrule.extras_mut().dst_ports.push(IrPortRange::single(443));
     r2_fw.security_mut().zone_policies.push(zrule.into());
     r2_fw.security_mut().firewall_sessions.pre_nat_zone_policy = true;
     r2_fw.security_mut().nat_rules.push(NatRule {
@@ -2387,8 +2375,11 @@ fn b90_symbolic_deep_lb_ipv6_shared_fib_nat6_zones_and_multi_start() {
     );
     let mut deny_ssh = ZonePolicyRule::new("DENY_SSH", AclAction::Deny);
     deny_ssh.src_zones.insert("DMZ".to_string());
-    deny_ssh.ip_protocols.push(IpProtocol::Tcp);
-    deny_ssh.dst_ports.push(IrPortRange::single(22));
+    deny_ssh.extras_mut().ip_protocols.push(IpProtocol::Tcp);
+    deny_ssh
+        .extras_mut()
+        .dst_ports
+        .push(IrPortRange::single(22));
     r_srv.security_mut().zone_policies.push(deny_ssh.into());
 
     let snap = NetworkSnapshot::new()
@@ -3761,15 +3752,14 @@ fn b91_fdd_schema_extensions_gc_limits_non_cartesian_and_symbolic_bidir() {
     let mut og_cfg = NeutralConfig::new();
     og_cfg.security_mut().network_object_groups.insert(
         "FQDN_MIX".to_string(),
-        NetworkObjectGroup {
-            name: "FQDN_MIX".to_string(),
-            prefixes: vec![IrIpv4Prefix::new(Ipv4Addr::new(10, 88, 0, 0), 24).expect("p")],
-            ipv6_prefixes: vec![
+        NetworkObjectGroup::new("FQDN_MIX".to_string())
+            .with_prefixes(vec![
+                IrIpv4Prefix::new(Ipv4Addr::new(10, 88, 0, 0), 24).expect("p"),
+            ])
+            .with_ipv6_prefixes(vec![
                 IrIpv6Prefix::new("2001:db8:88::".parse::<Ipv6Addr>().expect("v6"), 48).expect("p"),
-            ],
-            fqdns: vec!["app.example.test".to_string()],
-            nested_groups: vec![],
-        },
+            ])
+            .with_fqdns(vec!["app.example.test".to_string()]),
     );
     let mut resolutions = RuntimeResolutions::default();
     resolutions.fqdn_resolutions.insert(
@@ -3867,8 +3857,8 @@ fn b91_fdd_schema_extensions_gc_limits_non_cartesian_and_symbolic_bidir() {
         let mut zr = ZonePolicyRule::new("ALLOW_OUT", AclAction::Permit);
         zr.src_zones.insert("TRUST".to_string());
         zr.dst_zones.insert("UNTRUST".to_string());
-        zr.ip_protocols.push(IpProtocol::Tcp);
-        zr.dst_ports.push(IrPortRange::single(443));
+        zr.extras_mut().ip_protocols.push(IpProtocol::Tcp);
+        zr.extras_mut().dst_ports.push(IrPortRange::single(443));
         fw.security_mut().zone_policies.push(zr.into());
         fw
     };

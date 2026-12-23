@@ -72,7 +72,7 @@ fn eigrp_leaf(name: &str, link: &str, lo: &str, asn: u32, nets: &[&str]) -> Neut
     add_iface(&mut d, "GigabitEthernet0/0", link);
     add_iface(&mut d, "Loopback0", lo);
     d.neutral
-        .routing
+        .routing_mut()
         .eigrp_processes
         .push(make_eigrp(asn, nets));
     d
@@ -161,7 +161,7 @@ fn bgp_next_hop_local_ip_rejection_is_strictly_vrf_scoped() {
     let mut n12 = make_bgp_neighbor_comm(ip4(10, 10, 0, 2), 65_002);
     n12.export_policy = Some("EXPORT_VRF_A".to_string());
     bgp1.neighbors.insert(ip4(10, 10, 0, 2), n12);
-    r1.neutral.routing.bgp_processes.push(bgp1);
+    r1.neutral.routing_mut().bgp_processes.push(bgp1);
 
     // r2 has VRF_A (peering VRF) and VRF_B (unrelated VRF with overlapping RFC 1918 IPs).
     let mut r2 = make_device("r2");
@@ -172,7 +172,7 @@ fn bgp_next_hop_local_ip_rejection_is_strictly_vrf_scoped() {
     // Overlapping IPs owned by VRF_B must NOT cause false NEXT_HOP rejections in VRF_A.
     add_vrf_iface(&mut r2, "Loopback20", "VRF_B", "10.10.0.1/32");
     add_vrf_iface(&mut r2, "Loopback21", "VRF_B", "192.168.50.1/32");
-    r2.neutral.routing.static_routes.push(static_ip(
+    r2.neutral.routing_mut().static_routes.push(static_ip(
         "VRF_A",
         "192.168.50.1/32",
         Ipv4Addr::new(10, 10, 0, 1),
@@ -184,7 +184,7 @@ fn bgp_next_hop_local_ip_rejection_is_strictly_vrf_scoped() {
         ip4(10, 10, 0, 1),
         make_bgp_neighbor_comm(ip4(10, 10, 0, 1), 65_001),
     );
-    r2.neutral.routing.bgp_processes.push(bgp2);
+    r2.neutral.routing_mut().bgp_processes.push(bgp2);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", r1)
@@ -257,7 +257,7 @@ fn bgp_enforces_rfc1997_well_known_community_suppression() {
         .collect(),
     );
     set_confed(&mut r_src, 65_000, &[65_002]);
-    let bgp_src = &mut r_src.neutral.routing.bgp_processes[0];
+    let bgp_src = &mut r_src.neutral.routing_mut().bgp_processes[0];
     bgp_src.redistribute_connected = true;
     bgp_src.redistribute_connected_policy = Some("TAG_COMM".to_string());
 
@@ -341,7 +341,7 @@ fn bgp_ebgp_and_ibgp_multipath_limits_are_independent() {
             1,
             "10.0.1.1/30:10.0.1.2@65002;10.0.2.1/30:10.0.2.2@65003;10.0.3.1/30:10.0.3.2@65001;10.0.4.1/30:10.0.4.2@65001",
         );
-        let bgp = &mut r_dst.neutral.routing.bgp_processes[0];
+        let bgp = &mut r_dst.neutral.routing_mut().bgp_processes[0];
         bgp.maximum_paths_ebgp = mp_ebgp;
         bgp.maximum_paths_ibgp = mp_ibgp;
         bgp.multipath_relax = true;
@@ -375,7 +375,7 @@ fn bgp_custom_admin_distances_applied_in_main_rib() {
         "10.0.12.1/30:10.0.12.2@65002;10.0.13.1/30:10.0.13.2@65001",
         "10.10.1.1/24",
     );
-    let b1 = &mut r1.neutral.routing.bgp_processes[0];
+    let b1 = &mut r1.neutral.routing_mut().bgp_processes[0];
     b1.distance_ebgp = Some(35);
     b1.distance_ibgp = Some(180);
     b1.distance_local = Some(190);
@@ -439,12 +439,12 @@ fn bgp_maxas_limit_rejects_excessive_as_path_length() {
             },
         ],
     );
-    r1.neutral.routing.bgp_processes[0].redistribute_connected = true;
-    r1.neutral.routing.bgp_processes[0].redistribute_connected_policy =
+    r1.neutral.routing_mut().bgp_processes[0].redistribute_connected = true;
+    r1.neutral.routing_mut().bgp_processes[0].redistribute_connected_policy =
         Some("PREPEND_LONG".to_string());
 
     let mut r2 = node("r2", 65_002, 2, "10.0.12.2/30:10.0.12.1@65001");
-    r2.neutral.routing.bgp_processes[0].maxas_limit = Some(2);
+    r2.neutral.routing_mut().bgp_processes[0].maxas_limit = Some(2);
     let dp = dataplane_from_devices([("r1", r1), ("r2", r2)]);
     assert!(!bgp_has(&dp, "r2", "198.51.100.0/24"));
     assert!(bgp_has(&dp, "r2", "198.51.101.0/24"));
@@ -459,7 +459,8 @@ fn bgp_bestpath_med_missing_as_worst_prefers_explicit_med_over_missing() {
             1,
             "10.0.1.1/30:10.0.1.2@65002;10.0.2.1/30:10.0.2.2@65002",
         );
-        r_dst.neutral.routing.bgp_processes[0].bestpath_med_missing_as_worst = missing_as_worst;
+        r_dst.neutral.routing_mut().bgp_processes[0].bestpath_med_missing_as_worst =
+            missing_as_worst;
         let p1 = src(
             "p1",
             65_002,
@@ -559,13 +560,13 @@ fn bgp_redistribute_internal_gates_ibgp_to_eigrp_and_eigrp_to_bgp_advertises_to_
         insert_permit_policy(&mut r_mid.neutral, "EIGRP_TO_BGP", |s| {
             s.set_metric = Some(77);
         });
-        let b_mid = &mut r_mid.neutral.routing.bgp_processes[0];
+        let b_mid = &mut r_mid.neutral.routing_mut().bgp_processes[0];
         b_mid.redistribute_internal = redistribute_internal;
         b_mid.redistribute_eigrp = true;
         b_mid.redistribute_eigrp_policy = Some("EIGRP_TO_BGP".to_string());
         let mut e_mid = make_eigrp(100, &["10.0.3.0/30"]);
         e_mid.redistribute_bgp = true;
-        r_mid.neutral.routing.eigrp_processes.push(e_mid);
+        r_mid.neutral.routing_mut().eigrp_processes.push(e_mid);
 
         let r_eigrp = eigrp_leaf(
             "r_eigrp",
@@ -614,7 +615,7 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
     add_iface(&mut r_asbr, "Loopback2", "172.20.2.1/24"); // Redistributed as E2
     r_asbr
         .neutral
-        .routing
+        .routing_mut()
         .static_routes
         .push(static_discard(DEFAULT_VRF, "172.20.3.0/24"));
     let mut o_asbr = make_ospf(
@@ -647,7 +648,7 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
         );
     }
     o_asbr.advanced = Some(Box::new(adv_asbr));
-    r_asbr.neutral.routing.ospf_processes.push(o_asbr);
+    r_asbr.neutral.routing_mut().ospf_processes.push(o_asbr);
 
     let mut r_border = make_device("r_abr");
     add_iface(&mut r_border, "GigabitEthernet0/0", "10.0.1.2/30");
@@ -659,7 +660,7 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
         &[("10.0.1.0/30", 1), ("10.0.2.0/30", 0), ("172.20.0.1/32", 0)],
     );
     o_border.passive_interfaces.insert("Loopback0".to_string());
-    r_border.neutral.routing.ospf_processes.push(o_border);
+    r_border.neutral.routing_mut().ospf_processes.push(o_border);
 
     let mut r_bgp = bgp_dev(
         "r_bgp",
@@ -675,10 +676,10 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
     );
     r_bgp
         .neutral
-        .routing
+        .routing_mut()
         .static_routes
         .push(static_discard(DEFAULT_VRF, "198.51.201.0/24"));
-    r_bgp.neutral.routing.ospf_processes.push(make_ospf(
+    r_bgp.neutral.routing_mut().ospf_processes.push(make_ospf(
         v4a(3, 3, 3, 3),
         &[0],
         &[("10.0.2.0/30", 0)],
@@ -686,7 +687,7 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
     insert_permit_policy(&mut r_bgp.neutral, "PREPEND_65001", |s| {
         s.set_as_path_prepend = vec![65_001, 65_001];
     });
-    let b_bgp = &mut r_bgp.neutral.routing.bgp_processes[0];
+    let b_bgp = &mut r_bgp.neutral.routing_mut().bgp_processes[0];
     b_bgp.redistribute_ospf = true;
     b_bgp.redistribute_connected = true;
     b_bgp.redistribute_connected_policy = Some("PREPEND_65001".to_string());
@@ -791,7 +792,7 @@ fn bgp_remove_private_as_all_and_replace_as() {
         2,
         "10.0.1.2/30:10.0.1.1@65001;10.0.2.1/30:10.0.2.2@200;10.0.3.1/30:10.0.3.2@300",
     );
-    let b_mid = &mut r_mid.neutral.routing.bgp_processes[0];
+    let b_mid = &mut r_mid.neutral.routing_mut().bgp_processes[0];
     let mut pg_all = BgpPeerGroup::new("PG_ALL");
     pg_all.remove_private_as_all = true;
     b_mid.peer_groups.insert("PG_ALL".to_string(), pg_all);
@@ -840,14 +841,14 @@ fn bgp_filter_list_default_lp_replace_all_and_match_interfaces() {
         s.match_interfaces = vec!["Loopback1".into()];
     });
     add_as_path_list(&mut r1.neutral, "LOCAL_ONLY", "^$");
-    let b1 = &mut r1.neutral.routing.bgp_processes[0];
+    let b1 = &mut r1.neutral.routing_mut().bgp_processes[0];
     b1.redistribute_connected = true;
     b1.redistribute_connected_policy = Some("ONLY_LO1".to_string());
     bgp_nbr_mut(&mut r1, ip4(10, 0, 12, 2)).filter_list_out = Some("LOCAL_ONLY".to_string());
 
     let mut r2 = node("r2", 65_002, 2, "10.0.12.2/30:10.0.12.1@65001");
     add_as_path_list(&mut r2.neutral, "FROM_65001", "^65001$");
-    r2.neutral.routing.bgp_processes[0].default_local_preference = Some(150);
+    r2.neutral.routing_mut().bgp_processes[0].default_local_preference = Some(150);
     bgp_nbr_mut(&mut r2, ip4(10, 0, 12, 1)).filter_list_in = Some("FROM_65001".to_string());
 
     let dp = dataplane_from_devices([("r1", r1), ("r2", r2)]);
@@ -955,8 +956,8 @@ fn eigrp_combined_multi_asn_redistribute_eigrp_and_redistribute_bgp() {
             &[],
             &[(ip4(10, 0, 1, 2), 65_002), (ip4(10, 0, 2, 2), 65_001)],
         );
-        r_mid.neutral.routing.bgp_processes[0].redistribute_internal = redistribute_internal;
-        r_mid.neutral.routing.eigrp_processes.extend([
+        r_mid.neutral.routing_mut().bgp_processes[0].redistribute_internal = redistribute_internal;
+        r_mid.neutral.routing_mut().eigrp_processes.extend([
             make_eigrp(10, &["10.0.10.0/30"]),
             make_eigrp(20, &["10.0.20.0/30"]),
         ]);
@@ -1003,7 +1004,7 @@ fn eigrp_combined_multi_asn_redistribute_eigrp_and_redistribute_bgp() {
             rt.effective_seed_metric(rt.redistribute_eigrp[&30].metric),
             default_seed
         );
-        r_mid.neutral.routing.eigrp_processes.push(e100_mid);
+        r_mid.neutral.routing_mut().eigrp_processes.push(e100_mid);
 
         dataplane_from_devices([
             ("r_ext", r_ext),

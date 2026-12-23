@@ -60,8 +60,8 @@ fn i08_control_plane_cs6_dscp_permits_copp_and_local_output_acl() {
     n1.remote_as = Some(65002);
     bgp1.neighbors.insert(n1.peer_ip, n1);
     bgp1.networks.push(ip_pfx("192.0.2.0/24"));
-    r1.routing.bgp_processes.push(bgp1);
-    r1.routing.static_routes.push(make_static_route(
+    r1.routing_mut().bgp_processes.push(bgp1);
+    r1.routing_mut().static_routes.push(make_static_route(
         DEFAULT_VRF,
         "192.0.2.0/24",
         StaticRouteNextHop::Discard,
@@ -90,7 +90,7 @@ fn i08_control_plane_cs6_dscp_permits_copp_and_local_output_acl() {
     let mut n2 = BgpNeighbor::new(ip4(10, 0, 12, 1));
     n2.remote_as = Some(65001);
     bgp2.neighbors.insert(n2.peer_ip, n2);
-    r2.routing.bgp_processes.push(bgp2);
+    r2.routing_mut().bgp_processes.push(bgp2);
 
     // CoPP ACL on R2 that ALSO permits ONLY DSCP CS6 (48) and denies DSCP 0!
     let mut copp_acl = IpAccessList {
@@ -154,8 +154,8 @@ fn i02_cross_vrf_bgp_failure_blocks_remote_vrf_symmetrically() {
     n1.remote_as = Some(65002);
     bgp1.neighbors.insert(n1.peer_ip, n1);
     bgp1.networks.push(ip_pfx("198.51.100.0/24"));
-    r1.routing.bgp_processes.push(bgp1);
-    r1.routing.static_routes.push(make_static_route(
+    r1.routing_mut().bgp_processes.push(bgp1);
+    r1.routing_mut().static_routes.push(make_static_route(
         "VRF_A",
         "198.51.100.0/24",
         StaticRouteNextHop::Discard,
@@ -184,7 +184,7 @@ fn i02_cross_vrf_bgp_failure_blocks_remote_vrf_symmetrically() {
     let mut n2 = BgpNeighbor::new(ip4(10, 1, 2, 1));
     n2.remote_as = Some(65001);
     bgp2.neighbors.insert(n2.peer_ip, n2);
-    r2.routing.bgp_processes.push(bgp2);
+    r2.routing_mut().bgp_processes.push(bgp2);
 
     let mut l1 = Layer1Topology::new();
     connect_l1(&mut l1, "r1", "Ethernet1", "r2", "Ethernet1");
@@ -241,7 +241,7 @@ fn i05_resolution_import_policy_matches_ospf_source_protocol() {
         prefix: v4_pfx("10.0.12.0/30"),
         area: 0,
     });
-    r1.routing.ospf_processes.push(ospf1);
+    r1.routing_mut().ospf_processes.push(ospf1);
 
     // Policy permitting ONLY OSPF-learned routes for recursive BGP next-hop resolution.
     let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
@@ -258,7 +258,7 @@ fn i05_resolution_import_policy_matches_ospf_source_protocol() {
     n1.remote_as = Some(65001);
     n1.update_source = Some("Loopback0".to_string());
     bgp1.neighbors.insert(n1.peer_ip, n1);
-    r1.routing.bgp_processes.push(bgp1);
+    r1.routing_mut().bgp_processes.push(bgp1);
 
     let mut r2 = NeutralConfig::new();
     r2.interfaces.insert(
@@ -287,7 +287,7 @@ fn i05_resolution_import_policy_matches_ospf_source_protocol() {
         prefix: v4_pfx("10.0.12.0/30"),
         area: 0,
     });
-    r2.routing.ospf_processes.push(ospf2);
+    r2.routing_mut().ospf_processes.push(ospf2);
 
     let mut bgp2 = BgpProcess::new(65001);
     bgp2.router_id = Some(Ipv4Addr::new(10, 0, 0, 2));
@@ -296,8 +296,8 @@ fn i05_resolution_import_policy_matches_ospf_source_protocol() {
     n2.update_source = Some("Loopback0".to_string());
     bgp2.neighbors.insert(n2.peer_ip, n2);
     bgp2.networks.push(ip_pfx("203.0.113.0/24"));
-    r2.routing.bgp_processes.push(bgp2);
-    r2.routing.static_routes.push(make_static_route(
+    r2.routing_mut().bgp_processes.push(bgp2);
+    r2.routing_mut().static_routes.push(make_static_route(
         DEFAULT_VRF,
         "203.0.113.0/24",
         StaticRouteNextHop::Discard,
@@ -346,7 +346,7 @@ fn i06_redistribute_isis_into_bgp() {
     let mut isis1 = IsisProcess::new("CORE");
     isis1.net_address = Some(IsisNetAddress::parse("49.0001.0000.0000.0001.00").expect("NET"));
     isis1.level = IsisLevel::Level2;
-    r1.routing.isis_processes.push(isis1);
+    r1.routing_mut().isis_processes.push(isis1);
 
     let mut r2 = NeutralConfig::new();
     let mut r2_e1 = make_iface("Ethernet1", None, "10.0.12.2/30");
@@ -362,14 +362,14 @@ fn i06_redistribute_isis_into_bgp() {
     let mut isis2 = IsisProcess::new("CORE");
     isis2.net_address = Some(IsisNetAddress::parse("49.0001.0000.0000.0002.00").expect("NET"));
     isis2.level = IsisLevel::Level2;
-    r2.routing.isis_processes.push(isis2);
+    r2.routing_mut().isis_processes.push(isis2);
 
     let mut bgp2 = BgpProcess::new(65002);
     bgp2.redistribute_isis = true;
     let mut n2 = BgpNeighbor::new(ip4(10, 0, 23, 2));
     n2.remote_as = Some(65003);
     bgp2.neighbors.insert(n2.peer_ip, n2);
-    r2.routing.bgp_processes.push(bgp2);
+    r2.routing_mut().bgp_processes.push(bgp2);
 
     let mut r3 = NeutralConfig::new();
     r3.interfaces.insert(
@@ -380,7 +380,7 @@ fn i06_redistribute_isis_into_bgp() {
     let mut n3 = BgpNeighbor::new(ip4(10, 0, 23, 1));
     n3.remote_as = Some(65002);
     bgp3.neighbors.insert(n3.peer_ip, n3);
-    r3.routing.bgp_processes.push(bgp3);
+    r3.routing_mut().bgp_processes.push(bgp3);
 
     let mut l1 = Layer1Topology::new();
     connect_l1(&mut l1, "r1", "Ethernet1", "r2", "Ethernet1");
@@ -438,7 +438,7 @@ fn i06_vxlan_and_evpn_type5_use_non_default_underlay_vrf() {
                 make_iface("Vlan100", Some("TENANT_A"), tenant_ip),
             );
             // Underlay static route to remote VTEP in VRF UNDERLAY (NOT in DEFAULT_VRF!)
-            cfg.routing.static_routes.push(make_static_route(
+            cfg.routing_mut().static_routes.push(make_static_route(
                 "UNDERLAY",
                 &format!("{peer_lo_ip}/32"),
                 StaticRouteNextHop::Ip {
@@ -449,7 +449,7 @@ fn i06_vxlan_and_evpn_type5_use_non_default_underlay_vrf() {
             let mut vrf_bgp = BgpProcess::new(65000);
             vrf_bgp.vrf = "TENANT_A".to_string();
             vrf_bgp.redistribute_connected = true;
-            cfg.routing.bgp_processes.push(vrf_bgp);
+            cfg.routing_mut().bgp_processes.push(vrf_bgp);
 
             let mut l3vni = VxlanVniConfig::l3(50100, "TENANT_A");
             l3vni.source_interface = Some("Loopback0".to_string());
@@ -526,7 +526,7 @@ fn i07_max_ecmp_paths_applies_to_static_routes_in_direct_rib() {
         ("Ethernet2", ip4(10, 0, 2, 2)),
         ("Ethernet3", ip4(10, 0, 3, 2)),
     ] {
-        r1.routing.static_routes.push(make_static_route(
+        r1.routing_mut().static_routes.push(make_static_route(
             DEFAULT_VRF,
             "198.51.100.0/24",
             StaticRouteNextHop::InterfaceAndIp {
@@ -571,7 +571,7 @@ fn i01_multihop_ibgp_bfd_probes_udp_4784_and_materializes_traces() {
         "Ethernet1".to_string(),
         make_iface("Ethernet1", None, "10.0.12.1/30"),
     );
-    r1.routing.static_routes.push(make_static_route(
+    r1.routing_mut().static_routes.push(make_static_route(
         DEFAULT_VRF,
         "10.0.0.3/32",
         StaticRouteNextHop::Ip {
@@ -583,7 +583,7 @@ fn i01_multihop_ibgp_bfd_probes_udp_4784_and_materializes_traces() {
     n1.remote_as = Some(65001);
     n1.update_source = Some("Loopback0".to_string());
     bgp1.neighbors.insert(n1.peer_ip, n1);
-    r1.routing.bgp_processes.push(bgp1);
+    r1.routing_mut().bgp_processes.push(bgp1);
 
     let mut r2 = NeutralConfig::new();
     r2.interfaces.insert(
@@ -594,14 +594,14 @@ fn i01_multihop_ibgp_bfd_probes_udp_4784_and_materializes_traces() {
         "Ethernet2".to_string(),
         make_iface("Ethernet2", None, "10.0.23.1/30"),
     );
-    r2.routing.static_routes.push(make_static_route(
+    r2.routing_mut().static_routes.push(make_static_route(
         DEFAULT_VRF,
         "10.0.0.1/32",
         StaticRouteNextHop::Ip {
             address: ip4(10, 0, 12, 1),
         },
     ));
-    r2.routing.static_routes.push(make_static_route(
+    r2.routing_mut().static_routes.push(make_static_route(
         DEFAULT_VRF,
         "10.0.0.3/32",
         StaticRouteNextHop::Ip {
@@ -618,7 +618,7 @@ fn i01_multihop_ibgp_bfd_probes_udp_4784_and_materializes_traces() {
         "Ethernet1".to_string(),
         make_iface("Ethernet1", None, "10.0.23.2/30"),
     );
-    r3.routing.static_routes.push(make_static_route(
+    r3.routing_mut().static_routes.push(make_static_route(
         DEFAULT_VRF,
         "10.0.0.1/32",
         StaticRouteNextHop::Ip {
@@ -630,7 +630,7 @@ fn i01_multihop_ibgp_bfd_probes_udp_4784_and_materializes_traces() {
     n3.remote_as = Some(65001);
     n3.update_source = Some("Loopback0".to_string());
     bgp3.neighbors.insert(n3.peer_ip, n3);
-    r3.routing.bgp_processes.push(bgp3);
+    r3.routing_mut().bgp_processes.push(bgp3);
 
     // Enable `fall-over bfd` on R1 -> 10.0.0.3 via vendor extra attribute.
     let mut r1_dev = NeutralDeviceConfig::new(r1, ResidualConfig::default());
@@ -691,7 +691,7 @@ fn i08_denied_control_plane_obstruction_carries_witness_meta_and_flow_witness() 
     let mut n1 = BgpNeighbor::new(ip4(10, 0, 12, 2));
     n1.remote_as = Some(65002);
     bgp1.neighbors.insert(n1.peer_ip, n1);
-    r1.routing.bgp_processes.push(bgp1);
+    r1.routing_mut().bgp_processes.push(bgp1);
 
     let mut deny_all = IpAccessList {
         name: "DENY_ALL".to_string(),
@@ -711,7 +711,7 @@ fn i08_denied_control_plane_obstruction_carries_witness_meta_and_flow_witness() 
     let mut n2 = BgpNeighbor::new(ip4(10, 0, 12, 1));
     n2.remote_as = Some(65001);
     bgp2.neighbors.insert(n2.peer_ip, n2);
-    r2.routing.bgp_processes.push(bgp2);
+    r2.routing_mut().bgp_processes.push(bgp2);
 
     let mut r1_dev = NeutralDeviceConfig::new(r1, ResidualConfig::default());
     r1_dev

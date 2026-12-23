@@ -217,11 +217,11 @@ fn bf_8653_catalyst_system_cpp_acls_not_undefined() {
     let mut cpp = NeutralInterface::new("ControlPlane0");
     cpp.security_mut().ingress_ipv4_acl = Some("system-cpp-police-data".to_string());
     cpp.security_mut().ingress_ipv6_acl = Some("SYSTEM-CPP-DEFAULT".to_string());
-    model.interfaces.insert(cpp.name.clone(), cpp);
+    model.interfaces.insert(cpp.name.to_string(), cpp);
 
     let mut g1 = NeutralInterface::new("GigabitEthernet1/0/1");
     g1.security_mut().ingress_ipv4_acl = Some("MISSING_CUSTOM_ACL".to_string());
-    model.interfaces.insert(g1.name.clone(), g1);
+    model.interfaces.insert(g1.name.to_string(), g1);
 
     let snap = snap_from_models([("cat9300", model)]);
     let undef = UndefinedReferencesQuestion::new().execute(&snap);

@@ -55,8 +55,8 @@ COMMIT
     let input_acl = ipv4_acl(&model, "iptables_input");
     let fwd_acl = ipv4_acl(&model, "iptables_forward");
     assert_eqs!(
-        net_group(&model, "trusted_nets").prefixes => vec![v4_pfx("10.10.0.0/16"), v4_pfx("192.0.2.5/32")],
-        net_group(&model, "all_allowed").nested_groups => strs(&["trusted_nets"]),
+        net_group(&model, "trusted_nets").prefixes_vec() => vec![v4_pfx("10.10.0.0/16"), v4_pfx("192.0.2.5/32")],
+        net_group(&model, "all_allowed").nested_groups() => strs(&["trusted_nets"]),
         input_acl.lines.len() => 2,
         input_acl.lines[0].src_object_group.as_deref() => Some("trusted_nets"),
         input_acl.lines[0].action => AclAction::Permit,
@@ -91,7 +91,7 @@ fn bf_8965_linux_nftables_json_and_text_rulesets() {
         model.nat_rules()[1].overload
     );
     assert_eqs!(
-        net_group(&model, "admin_cidrs").prefixes.len() => 2,
+        net_group(&model, "admin_cidrs").prefixes().len() => 2,
         acl.lines.len() => 3,
         acl.lines[1].src_object_group.as_deref() => Some("admin_cidrs"),
         acl.lines[1].dst_ports.len() => 2,

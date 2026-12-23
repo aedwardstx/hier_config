@@ -955,7 +955,7 @@ mod tests {
                 ("Vlan10", p4(192, 168, 10, 1, 24)),
             ],
         );
-        r2.routing.static_routes.push(static_route(
+        r2.routing_mut().static_routes.push(static_route(
             DEFAULT_VRF,
             p4(10, 255, 0, 1, 32),
             StaticRouteNextHop::Ip {

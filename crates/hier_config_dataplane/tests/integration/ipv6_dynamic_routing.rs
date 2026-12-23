@@ -69,7 +69,7 @@ fn ospfv3_dev(host: &str, rid: Ipv4Addr, spec: &str) -> NeutralDeviceConfig {
     model.system.hostname = Some(host.to_string());
     let mut proc = Ospfv3Process::new("1");
     proc.router_id = Some(rid);
-    model.routing.ospfv3_processes.push(proc);
+    model.routing_mut().ospfv3_processes.push(proc);
     for part in spec.split(';').map(str::trim).filter(|p| !p.is_empty()) {
         let (name, rest) = part.split_once('=').expect("if=rest");
         let (cidr, o_spec) = rest.split_once('@').expect("cidr@area/cost");
@@ -110,7 +110,7 @@ fn build_bgp_v6_model(
         activated_neighbors,
         ..BgpIpv6UnicastConfig::default()
     });
-    model.routing.bgp_processes.push(bgp);
+    model.routing_mut().bgp_processes.push(bgp);
     model
 }
 
@@ -174,9 +174,9 @@ fn ospfv3_redistribute_static_installs_ospf_e2() {
         v4a(1, 1, 1, 1),
         "GigabitEthernet0/0=2001:db8:12::1/64@0/5",
     );
-    r1.neutral.routing.ospfv3_processes[0].redistribute_static = true;
+    r1.neutral.routing_mut().ospfv3_processes[0].redistribute_static = true;
     r1.neutral
-        .routing
+        .routing_mut()
         .static_routes
         .push(static_discard(DEFAULT_VRF, "2001:db8:99::/48"));
     let r2 = ospfv3_dev(
@@ -235,7 +235,7 @@ fn multi_as_mp_bgp_ipv6_ebgp_ibgp_policy_and_link_local_next_hop() {
         s.set_local_preference = Some(250);
     });
     insert_policy(&mut r2_model, "FILTER_IN", vec![stmt]);
-    let v6_nbrs = &mut r2_model.routing.bgp_processes[0]
+    let v6_nbrs = &mut r2_model.routing_mut().bgp_processes[0]
         .ipv6_unicast
         .as_mut()
         .expect("v6")
@@ -547,8 +547,8 @@ fn mp_bgp_ipv6_multipath_preserves_ecmp_and_custom_admin_distances() {
         &[],
         &[("2001:db8:12::2", 65002), ("2001:db8:13::2", 65002)],
     );
-    r1.routing.bgp_processes[0].maximum_paths_ebgp = Some(2);
-    r1.routing.bgp_processes[0].distance_ebgp = Some(25);
+    r1.routing_mut().bgp_processes[0].maximum_paths_ebgp = Some(2);
+    r1.routing_mut().bgp_processes[0].distance_ebgp = Some(25);
 
     let r2 = build_bgp_v6_model(
         "r2",
@@ -633,7 +633,7 @@ fn mp_bgp_ipv6_step8_igp_cost_tie_break_over_ospfv3() {
             activated_neighbors: activated,
             ..BgpIpv6UnicastConfig::default()
         });
-        dev.neutral.routing.bgp_processes.push(bgp);
+        dev.neutral.routing_mut().bgp_processes.push(bgp);
     };
 
     add_ibgp(
@@ -695,7 +695,7 @@ fn mp_bgp_ipv6_allowas_in_remove_private_as_and_policy_chain() {
         ],
     );
     // r2 removes private AS (65001) on export to r3 (AS 65003).
-    r2.routing.bgp_processes[0]
+    r2.routing_mut().bgp_processes[0]
         .ipv6_unicast
         .as_mut()
         .expect("v6")
@@ -715,7 +715,7 @@ fn mp_bgp_ipv6_allowas_in_remove_private_as_and_policy_chain() {
         s.set_local_preference = Some(333);
     });
     insert_policy(&mut r3, "CHAIN_LP", vec![stmt]);
-    r3.routing.bgp_processes[0]
+    r3.routing_mut().bgp_processes[0]
         .ipv6_unicast
         .as_mut()
         .expect("v6")
@@ -731,7 +731,7 @@ fn mp_bgp_ipv6_allowas_in_remove_private_as_and_policy_chain() {
         &[],
         &[("2001:db8:24::1", 65002)],
     );
-    r4.routing.bgp_processes[0]
+    r4.routing_mut().bgp_processes[0]
         .ipv6_unicast
         .as_mut()
         .expect("v6")

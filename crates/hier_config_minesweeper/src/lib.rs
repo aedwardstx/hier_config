@@ -1,10 +1,10 @@
 //! Pure-Rust Minesweeper symbolic BGP route-policy verification engine.
 //!
-//! Provides exact, deterministic symbolic verification of [`RoutePolicy`] definitions
+//! Provides exact, deterministic symbolic verification of `RoutePolicy` definitions
 //! without any external SMT solver dependency:
 //! - [`search_route_policy`] / [`try_search_route_policy`] / [`search_route_policy_all`]:
 //!   compiles a route policy into a DAG-merged `TransferSummary` over a shared
-//!   [`BddArena`](hier_config_symbolic::bdd::BddArena) encoding `(PrefixClass, NextHopAtom,
+//!   [`BddArena`] encoding `(PrefixClass, NextHopAtom,
 //!   EnvPredicates, CommunityAtoms)` and solves symbolic AS-path constraints via a
 //!   bounded product-DFA BFS solver and affine scalar constraints via exact `i128`
 //!   preimages.
@@ -26,6 +26,7 @@
 //! [`MinesweeperStats::witness_mismatch_count`].
 
 #![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::assert_is_empty))]
 
 #[allow(dead_code)]
 pub(crate) mod as_path_dfa;

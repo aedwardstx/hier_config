@@ -2,7 +2,7 @@
 //! MPLS, and cryptographic posture.
 
 #![forbid(unsafe_code)]
-#![allow(dead_code)]
+#![allow(dead_code, clippy::assert_is_empty)]
 
 #[path = "behavioral_mods/crypto_posture_cov.rs"]
 mod crypto_posture_cov;

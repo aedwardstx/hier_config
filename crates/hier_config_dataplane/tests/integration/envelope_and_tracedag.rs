@@ -713,7 +713,7 @@ fn clos_8_stage_8_way_ecmp_bounded_tracedag_terminates_fast() {
         add_link("SRC", &i1, ip1, &peer, "up0", ip2, &mut cfgs);
         cfgs.get_mut("SRC")
             .unwrap()
-            .routing
+            .routing_mut()
             .static_routes
             .push(StaticRoute::new(
                 dst_prefix,
@@ -735,7 +735,7 @@ fn clos_8_stage_8_way_ecmp_bounded_tracedag_terminates_fast() {
                 add_link(&n1, &i1, ip1, &n2, &i2, ip2, &mut cfgs);
                 cfgs.get_mut(&n1)
                     .unwrap()
-                    .routing
+                    .routing_mut()
                     .static_routes
                     .push(StaticRoute::new(
                         dst_prefix,
@@ -755,7 +755,7 @@ fn clos_8_stage_8_way_ecmp_bounded_tracedag_terminates_fast() {
         add_link(&n1, "down0", ip1, "DST", &i2, ip2, &mut cfgs);
         cfgs.get_mut(&n1)
             .unwrap()
-            .routing
+            .routing_mut()
             .static_routes
             .push(StaticRoute::new(
                 dst_prefix,

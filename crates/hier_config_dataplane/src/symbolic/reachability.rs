@@ -454,11 +454,9 @@ impl SymbolicReachabilityEngine<'_> {
                 || !d.neutral.zone_policies().is_empty()
                 || !d.neutral.nat_rules().is_empty()
         });
-        let memo_eligible = no_path_constraints
-            && ctx.caches.bidir_fwd.is_none()
-            && ctx.caches.bidir_rev.is_none()
-            && (loc.depth >= 1 || ctx.caches.is_multi_start)
-            && dev.is_none_or(|d| {
+        let no_bidir_cache = ctx.caches.bidir_fwd.is_none() && ctx.caches.bidir_rev.is_none();
+        let device_memo_safe = || {
+            dev.is_none_or(|d| {
                 d.neutral.virtual_servers().is_none_or(BTreeMap::is_empty)
                     && d.neutral.interfaces.values().all(|i| !i.local_proxy_arp())
                     && d.neutral
@@ -469,7 +467,12 @@ impl SymbolicReachabilityEngine<'_> {
                         .ipv6_acls_or_empty()
                         .values()
                         .all(|a| a.lines.iter().all(|l| l.interface_match.is_none()))
-            });
+            })
+        };
+        let memo_eligible = no_path_constraints
+            && no_bidir_cache
+            && (loc.depth >= 1 || ctx.caches.is_multi_start)
+            && device_memo_safe();
 
         if memo_eligible {
             let interner = self.dataplane.interner();

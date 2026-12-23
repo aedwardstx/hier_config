@@ -19,8 +19,8 @@ fn assert_ios_obj_groups_and_acl(m: &hier_config_ir::NeutralConfig) {
     let internal = net_group(m, "INTERNAL_SUBNETS");
     let acl_line = &ipv4_acl(m, "EDGE_IN").lines[0];
     assert_eqs!(
-        sec.network_object_groups.len() => 2; internal.prefixes.len() => 2;
-        internal.nested_groups => strs(&["EXTRA_NETS"]);
+        sec.network_object_groups.len() => 2; internal.prefixes().len() => 2;
+        internal.nested_groups() => strs(&["EXTRA_NETS"]);
         sec.service_object_groups.len() => 2; svc_group(m, "WEB_SERVICES").entries.len() => 8;
         acl_line.service_object_group.as_deref() => Some("WEB_SERVICES");
         acl_line.src_object_group.as_deref() => Some("INTERNAL_SUBNETS");

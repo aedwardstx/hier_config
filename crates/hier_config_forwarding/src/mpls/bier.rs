@@ -554,7 +554,7 @@ mod tests {
                 for &(ifn, cost) in costs {
                     ospf.interface_costs.insert(ifn.into(), cost);
                 }
-                n.routing.ospf_processes.push(ospf);
+                n.routing_mut().ospf_processes.push(ospf);
             }
             n
         };

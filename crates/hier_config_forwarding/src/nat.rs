@@ -1,6 +1,6 @@
 //! ACL object-group expansion, concrete & symbolic NAT transforms, and
-//! Policy-Based Routing (PBR) evaluation helpers for [`crate::TracerouteEngine`]
-//! and [`crate::SymbolicReachabilityEngine`].
+//! Policy-Based Routing (PBR) evaluation helpers for `crate::TracerouteEngine`
+//! and `crate::SymbolicReachabilityEngine`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -172,7 +172,7 @@ pub struct SymbolicNat64Match {
     pub src_prefix_len: u8,
 }
 
-/// Single symbolic IPv6 NAT66 rule partition returned by [`partition_symbolic_nat_all`].
+/// Single symbolic IPv6 NAT66 rule partition returned by `partition_symbolic_nat_all`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SymbolicNat66Match {
     /// Original (pre-NAT66) header-space BDD matched by this rule.

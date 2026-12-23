@@ -331,7 +331,7 @@ fn assert_comprehensive_vrf_vlan_and_acl(model: &NeutralConfig) {
 #[test]
 fn emit_rejects_unsupported_next_vrf_static_route() {
     let mut model = NeutralConfig::new();
-    model.routing.static_routes.push(StaticRoute {
+    model.routing_mut().static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: ip_pfx("10.0.0.0/8"),
         next_hop: StaticRouteNextHop::NextVrf {
@@ -648,9 +648,9 @@ fn build_arb_neutral_config(
     iface.enabled = if enabled { None } else { Some(false) };
     iface.l3_mut().ipv4_addresses.push(v4);
     iface.l3_mut().ipv6_addresses.push(v6);
-    model.interfaces.insert(iface.name.clone(), iface);
+    model.interfaces.insert(iface.name.to_string(), iface);
 
-    model.routing.static_routes.push(StaticRoute {
+    model.routing_mut().static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V4(v4.canonical()),
         next_hop: nh_ip(ip4(192, 0, 2, 1)),

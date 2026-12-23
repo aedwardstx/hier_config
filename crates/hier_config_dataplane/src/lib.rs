@@ -16,6 +16,7 @@
 //!   two-snapshot differential reachability, and concrete witness extraction.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::assert_is_empty))]
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -1042,7 +1043,7 @@ impl Dataplane {
     ///
     /// Re-synthesizes topology from `delta_snapshot`, forks `RouteArena` in `O(1)`, and
     /// re-converges only the affected dirty routing cone reusing this dataplane's converged
-    /// [`ControlPlaneFilters`], with lazy per-VRF FIB compilation and zero auxiliary MPLS/SRv6/
+    /// `ControlPlaneFilters`, with lazy per-VRF FIB compilation and zero auxiliary MPLS/SRv6/
     /// multicast/obstruction recomputation.
     #[must_use]
     pub fn fork_with_snapshot_link_down_lazy(&self, delta_snapshot: &NetworkSnapshot) -> Self {
@@ -1795,8 +1796,8 @@ impl Dataplane {
     }
 
     /// Returns (and caches) an immutable [`SymbolicBddSeed`] containing precompiled shared
-    /// [`RelativeVrfFib`] partitions, common interface ACLs, and security-zone policy BDDs
-    /// suitable for sharing across parallel [`BddArena`] worker threads.
+    /// `RelativeVrfFib` partitions, common interface ACLs, and security-zone policy BDDs
+    /// suitable for sharing across parallel `BddArena` worker threads.
     ///
     /// # Errors
     /// Returns [`BddLimitError`] if precompilation exceeds `max_bdd_nodes`.
@@ -1824,7 +1825,7 @@ impl Dataplane {
     ///
     /// # Errors
     /// Returns [`ApLimitError`] if policy atom count exceeds [`MAX_POLICY_ATOMS`] or
-    /// [`FddArena`] hits its node budget.
+    /// `FddArena` hits its node budget.
     pub fn factored_index(&self) -> Result<Arc<FactoredSnapshotIndex>, ApLimitError> {
         self.inner
             .factored_index
@@ -1892,7 +1893,7 @@ impl Dataplane {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Returns the number of distinct [`RelativeVrfFib`] tries shared across compiled FIBs.
+    /// Returns the number of distinct `RelativeVrfFib` tries shared across compiled FIBs.
     #[must_use]
     pub fn unique_shared_fib_count(&self) -> usize {
         let mut ptrs: FxHashSet<usize> = FxHashSet::default();
@@ -2430,7 +2431,7 @@ fn routing_inputs_equal(a: &NetworkSnapshot, b: &NetworkSnapshot) -> bool {
 
 impl Dataplane {
     /// Traces a multicast flow `(source, group)` from `(start_node, vrf)` with
-    /// [`MulticastTraceOptions`] (`FailureMask`, DSCP, TTL, L4 ports, and filter context)
+    /// `MulticastTraceOptions` (`FailureMask`, DSCP, TTL, L4 ports, and filter context)
     /// without rebuilding [`NetworkSnapshot`].
     #[must_use]
     pub fn trace_multicast_with_options(

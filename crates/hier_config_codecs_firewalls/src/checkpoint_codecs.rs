@@ -795,7 +795,7 @@ mod tests {
         );
         assert_eq!(m2.zone_policies().len(), 1);
         assert_eq!(m2.zone_policies()[0].action, AclAction::Permit);
-        assert_eq!(m2.zone_policies()[0].src_prefixes.len(), 1);
-        assert_eq!(m2.zone_policies()[0].dst_prefixes.len(), 1);
+        assert_eq!(m2.zone_policies()[0].src_prefixes().len(), 1);
+        assert_eq!(m2.zone_policies()[0].dst_prefixes().len(), 1);
     }
 }

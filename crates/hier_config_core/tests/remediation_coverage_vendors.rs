@@ -1,3 +1,4 @@
+#![allow(clippy::assert_is_empty)]
 use hier_config_core::remediation::future_with_report;
 use hier_config_core::{Platform, Tree};
 

@@ -1,5 +1,5 @@
 //! Azure networking model lowering (`VNets`, Subnets, NSGs, UDRs, VMs) into
-//! [`NeutralDeviceConfig`] & [`NetworkSnapshot`].
+//! `NeutralDeviceConfig` & [`NetworkSnapshot`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -244,7 +244,7 @@ define_cloud_json_loaders!(
 );
 
 /// Lowers an [`AzureSnapshot`] into vendor-neutral `VNet` routers, Azure Firewalls,
-/// Application Gateways, and VM [`HostEndpoint`]s inside `snapshot`.
+/// Application Gateways, and VM `HostEndpoint`s inside `snapshot`.
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnapshot) {
     let nsg_by_name: BTreeMap<&str, &AzureNsg> =

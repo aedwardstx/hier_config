@@ -63,9 +63,9 @@ fn build_two_router_ospf_snapshot(
         let mut r = NeutralConfig::new();
         let mut eth = iface_v4("GigabitEthernet0/0", link_cidr);
         eth.mtu = mtu;
-        r.interfaces.insert(eth.name.clone(), eth);
+        r.interfaces.insert(eth.name.to_string(), eth);
         let lo = iface_v4("Loopback0", lo_cidr);
-        r.interfaces.insert(lo.name.clone(), lo);
+        r.interfaces.insert(lo.name.to_string(), lo);
         let mut ospf = OspfProcess::new("1");
         ospf.interface_areas.insert("GigabitEthernet0/0".into(), 0);
         ospf.interface_areas.insert("Loopback0".into(), 0);
@@ -364,7 +364,7 @@ fn ospf_automatic_router_id_inference_highest_loopback_else_highest_non_loopback
     );
     let mut shut_lo = iface_v4("Loopback2", "10.0.0.99/32");
     shut_lo.enabled = Some(false);
-    d1.interfaces.insert(shut_lo.name.clone(), shut_lo);
+    d1.interfaces.insert(shut_lo.name.to_string(), shut_lo);
     let ospf1 = OspfProcess::new("CORE");
     assert_eq!(
         infer_ospf_router_id(&d1, &ospf1),
@@ -378,7 +378,7 @@ fn ospf_automatic_router_id_inference_highest_loopback_else_highest_non_loopback
     add_v4(&mut d2, "GigabitEthernet0/0/0/1", "172.16.9.1/24");
     let mut sw = iface_v4("GigabitEthernet0/0/0/2", "192.168.250.1/24");
     sw.l2_mut().mode = Some(SwitchportMode::Access);
-    d2.interfaces.insert(sw.name.clone(), sw);
+    d2.interfaces.insert(sw.name.to_string(), sw);
     let ospf2 = OspfProcess::new("CORE");
     assert_eq!(
         infer_ospf_router_id(&d2, &ospf2),
@@ -579,7 +579,7 @@ fn bgp_peer_configuration_reports_enabled_address_families() {
     let mut model = NeutralConfig::new();
     let mut eth = iface_v4("Ethernet1", "10.0.12.1/30");
     eth.l3_mut().ipv6_addresses.push(v6("2001:db8:12::1/64"));
-    model.interfaces.insert(eth.name.clone(), eth);
+    model.interfaces.insert(eth.name.to_string(), eth);
 
     // Enable EVPN (VXLAN VNI) and VPNv4 (VRF route-target leaking).
     model.overlays_mut().vxlan_vnis.insert(

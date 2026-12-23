@@ -229,7 +229,7 @@ fn build_3d_object_group_config() -> (NeutralConfig, IpAccessList) {
         for i in 0u32..1_000 {
             let third = u8::try_from((i >> 8) & 0xFF).expect("u8");
             let fourth = u8::try_from(i & 0xFF).expect("u8");
-            group.prefixes.push(
+            group.push_prefix(
                 Ipv4Prefix::new(Ipv4Addr::new(10, second_octet, third, fourth), 32).expect("v4"),
             );
         }
@@ -317,13 +317,11 @@ fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
     ] {
         cfg.security_mut().network_object_groups.insert(
             name.to_string(),
-            Arc::new(NetworkObjectGroup {
-                name: name.to_string(),
-                prefixes: pfx.map(v4).into_iter().collect(),
-                ipv6_prefixes: Vec::new(),
-                fqdns: Vec::new(),
-                nested_groups: vec![nested.to_string()],
-            }),
+            Arc::new(
+                NetworkObjectGroup::new(name.to_string())
+                    .with_prefixes(pfx.map(v4))
+                    .with_nested_groups(vec![nested.to_string()]),
+            ),
         );
     }
     for (name, protocol, port, nested) in [
@@ -333,7 +331,7 @@ fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
         cfg.security_mut().service_object_groups.insert(
             name.to_string(),
             Arc::new(ServiceObjectGroup {
-                name: name.to_string(),
+                name: name.to_string().into(),
                 entries: vec![ServiceObjectEntry {
                     protocol,
                     dst_ports: vec![PortRange::single(port)],
@@ -461,15 +459,17 @@ fn build_200x200x20_dual_stack_fqdn_og_fixture() -> (
         for i in 100u16..200 {
             let lo = u8::try_from(i & 0xFF).expect("u8");
             child
-                .prefixes
-                .push(Ipv4Prefix::new(Ipv4Addr::new(10, v4_second, 1, lo), 32).expect("v4"));
-            child.ipv6_prefixes.push(
+                .push_prefix(Ipv4Prefix::new(Ipv4Addr::new(10, v4_second, 1, lo), 32).expect("v4"));
+            child.extra_mut().ipv6_prefixes.push(
                 Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, v6_seg, 1, 0, 0, 0, i), 128)
                     .expect("v6"),
             );
         }
         if add_fqdn {
-            child.fqdns.push("api.example.internal".to_string());
+            child
+                .extra_mut()
+                .fqdns
+                .push("api.example.internal".to_string().into());
         }
         cfg.security_mut()
             .network_object_groups
@@ -478,14 +478,15 @@ fn build_200x200x20_dual_stack_fqdn_og_fixture() -> (
         let mut root = NetworkObjectGroup::new(root_name);
         for i in 0u16..100 {
             let lo = u8::try_from(i & 0xFF).expect("u8");
-            root.prefixes
-                .push(Ipv4Prefix::new(Ipv4Addr::new(10, v4_second, 0, lo), 32).expect("v4"));
-            root.ipv6_prefixes.push(
+            root.push_prefix(Ipv4Prefix::new(Ipv4Addr::new(10, v4_second, 0, lo), 32).expect("v4"));
+            root.extra_mut().ipv6_prefixes.push(
                 Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, v6_seg, 0, 0, 0, 0, i), 128)
                     .expect("v6"),
             );
         }
-        root.nested_groups.push(child_name.to_string());
+        root.extra_mut()
+            .nested_groups
+            .push(child_name.to_string().into());
         cfg.security_mut()
             .network_object_groups
             .insert(root_name.to_string(), Arc::new(root));
@@ -746,7 +747,7 @@ fn non_expanding_200x200x20_ipv4_and_ipv6_nested_fqdn_object_groups_fdd_and_bdd(
         .ipv6_addresses
         .push(v6("2001:db8:f00d::77/128"));
     r1.interfaces.insert("lo0".to_string(), lo0);
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         IpPrefix::V4(v4("10.40.0.0/16")),
         StaticRouteNextHop::Interface {
             interface: "eth0".to_string(),

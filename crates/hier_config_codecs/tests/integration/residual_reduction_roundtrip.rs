@@ -1084,7 +1084,7 @@ router bgp 65100
     assert_all!(
         ios.neutral.policy.prefix_lists.contains_key("PL_V6"),
         !net_group(&ios.neutral, "OG_V6_NET")
-            .ipv6_prefixes
+            .ipv6_prefixes()
             .is_empty(),
     );
 
@@ -1259,7 +1259,7 @@ end
 ";
     let fgt = assert_zero_residual_and_lossless(Platform::FortinetFortios, fortios_raw);
     assert_all!(
-        !net_group(&fgt.neutral, "lan-v6").ipv6_prefixes.is_empty(),
+        !net_group(&fgt.neutral, "lan-v6").ipv6_prefixes().is_empty(),
         bgp0(&fgt.neutral).neighbors[&ip4(10, 90, 1, 254)]
             .password
             .is_some(),

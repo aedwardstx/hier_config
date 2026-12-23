@@ -90,7 +90,7 @@ fn multi_as_ios_eos_junos_ospf_and_bgp_converges_and_forwards_end_to_end() {
         set protocols bgp group EBGP type external\n\
         set protocols bgp group EBGP neighbor 10.0.34.1 peer-as 65001\n";
     let mut r4_dev = parse_device(Platform::JuniperJunos, r4_junos);
-    r4_dev.neutral.routing.bgp_processes[0].redistribute_connected = true;
+    r4_dev.neutral.routing_mut().bgp_processes[0].redistribute_connected = true;
 
     let dp = dataplane_from_devices([
         ("r1", parse_device(Platform::CiscoIos, &r1_cfg)),
@@ -791,7 +791,7 @@ fn junos_export_policy_chain_and_local_as_without_replace_as() {
         ),
     );
     let mut j_dev = parse_device(Platform::JuniperJunos, &j_exp);
-    j_dev.neutral.routing.bgp_processes[0].redistribute_connected = true;
+    j_dev.neutral.routing_mut().bgp_processes[0].redistribute_connected = true;
     let peer = ios_bgp(
         "peer-ios 65002 192.0.2.2 198.51.100.2->198.51.100.1@65099",
         " maximum-paths 2\n",
@@ -899,7 +899,7 @@ fn upstream_batfish_bgp_and_rpl_testrigs() {
 
     let la_rel = "vendor/arista/grammar/snapshots/arista-bgp-local-as";
     let (r1, mut r2) = (load(la_rel, "r1", eos), load(la_rel, "r2", eos));
-    r2.neutral.routing.bgp_processes[0].redistribute_connected = true;
+    r2.neutral.routing_mut().bgp_processes[0].redistribute_connected = true;
     let dp_local_as = dataplane_from_devices([("r1", r1), ("r2", r2)]);
     assert!(dp_local_as.report().converged);
     assert_eq!(bgp_route(&dp_local_as, "r1", "2.2.2.2/32").as_path, vec![2]);

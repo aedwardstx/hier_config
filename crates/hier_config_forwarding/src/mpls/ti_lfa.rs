@@ -993,7 +993,7 @@ mod tests {
     ) -> (String, NeutralDeviceConfig) {
         let (n, mut dev) = test_sr_router(name, ip, srgb, sid, false);
         if enable_tilfa {
-            dev.neutral.routing.isis_processes[0].ti_lfa = Some(TiLfaConfig {
+            dev.neutral.routing_mut().isis_processes[0].ti_lfa = Some(TiLfaConfig {
                 enabled: true,
                 node_protection: node_prot,
                 srlg_protection: false,
@@ -1166,7 +1166,7 @@ mod tests {
         let run_with_tiebreakers = |tiebreakers: Vec<TiLfaTiebreaker>| {
             let mut snap = NetworkSnapshot::new();
             let (s_name, mut s_dev) = mk_node("S", [10, 0, 0, 1], (16000, 23999), 1, true, false);
-            s_dev.neutral.routing.isis_processes[0].ti_lfa = Some(TiLfaConfig {
+            s_dev.neutral.routing_mut().isis_processes[0].ti_lfa = Some(TiLfaConfig {
                 enabled: true,
                 node_protection: false,
                 srlg_protection: false,

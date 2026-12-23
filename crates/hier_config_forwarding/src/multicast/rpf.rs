@@ -924,7 +924,7 @@ mod tests {
     #[test]
     fn recursive_loopback_nexthop_and_passive_pim_rpf_resolution() {
         let mut r1 = node("r1", &[("Ethernet1", p4(10, 0, 12, 1, 30))]);
-        r1.routing.static_routes.push(static_route(
+        r1.routing_mut().static_routes.push(static_route(
             DEFAULT_VRF,
             p4(10, 255, 0, 2, 32),
             StaticRouteNextHop::Ip {
@@ -932,7 +932,7 @@ mod tests {
             },
             1,
         ));
-        r1.routing.static_routes.push(static_route(
+        r1.routing_mut().static_routes.push(static_route(
             DEFAULT_VRF,
             p4(192, 168, 50, 0, 24),
             StaticRouteNextHop::Ip {
@@ -972,7 +972,7 @@ mod tests {
     #[test]
     fn extranet_next_vrf_leaked_route_and_mbgp_policy_work() {
         let mut r1 = node("r1", &[("Ethernet1", p4(10, 0, 12, 1, 30))]);
-        r1.routing.bgp_processes.push(BgpProcess::new(65001));
+        r1.routing_mut().bgp_processes.push(BgpProcess::new(65001));
         for vn in ["RX_VRF", "SRC_VRF"] {
             r1.vrfs.insert(vn.into(), vrf(vn, None, None));
         }
@@ -980,7 +980,7 @@ mod tests {
             "Ethernet0".into(),
             vrf_iface("Ethernet0", p4(172, 16, 1, 1, 24), "SRC_VRF"),
         );
-        r1.routing.static_routes.push(static_route(
+        r1.routing_mut().static_routes.push(static_route(
             "RX_VRF",
             p4(172, 16, 1, 0, 24),
             StaticRouteNextHop::NextVrf {
@@ -1028,7 +1028,7 @@ mod tests {
         });
 
         let mut r2 = node("r2", &[("Ethernet1", p4(10, 0, 12, 2, 30))]);
-        r2.routing.bgp_processes.push(BgpProcess::new(65002));
+        r2.routing_mut().bgp_processes.push(BgpProcess::new(65002));
         r2.multicast_mut()
             .mbgp_mut()
             .networks_v4

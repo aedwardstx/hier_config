@@ -473,11 +473,10 @@ fn compare_filters_and_find_matching_lines_support_ipv6_fqdn_and_zone_policies()
         let sec = cur_cfg.security_mut();
         sec.network_object_groups.insert(
             "V6_API".to_string(),
-            Arc::new(NetworkObjectGroup {
-                name: "V6_API".to_string(),
-                fqdns: vec!["v6api.example.com".to_string()],
-                ..Default::default()
-            }),
+            Arc::new(
+                NetworkObjectGroup::new("V6_API".to_string())
+                    .with_fqdns(vec!["v6api.example.com".to_string()]),
+            ),
         );
         let mut l6 = Ipv6AclLine::new(AclAction::Permit);
         l6.dst_object_group = Some("V6_API".to_string());

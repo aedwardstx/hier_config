@@ -2575,7 +2575,7 @@ mod tests {
             },
         );
         tracked.track_id = Some(10);
-        r1.neutral.routing.static_routes.push(tracked);
+        r1.neutral.routing_mut().static_routes.push(tracked);
         push_static_discard(&mut r1.neutral, "192.0.2.0/24");
 
         let dp = Dataplane::from_snapshot(&NetworkSnapshot::new().with_device("r1", r1));
@@ -2636,13 +2636,13 @@ mod tests {
         add_v4_iface(&mut r1.neutral, "Ethernet1", "10.0.0.1/30");
         let mut ospf = OspfProcess::new("1");
         ospf.interface_areas.insert("Ethernet1".to_string(), 0);
-        r1.neutral.routing.ospf_processes.push(ospf);
+        r1.neutral.routing_mut().ospf_processes.push(ospf);
 
         let mut bgp = BgpProcess::new(65_001);
         let mut nbr = BgpNeighbor::new(v4_ip("10.0.0.2"));
         nbr.remote_as = Some(65_002);
         bgp.neighbors.insert(nbr.peer_ip, nbr);
-        r1.neutral.routing.bgp_processes.push(bgp);
+        r1.neutral.routing_mut().bgp_processes.push(bgp);
 
         let dp = Dataplane::from_snapshot(&NetworkSnapshot::new().with_device("r1", r1));
         let issues = ResiliencyScannerQuestion::new()
@@ -2666,7 +2666,7 @@ mod tests {
                 bandwidth_kbps: Some(10_000_000),
                 ..EigrpInterfaceConfig::default()
             });
-            r1.neutral.interfaces.insert(m.name.clone(), m);
+            r1.neutral.interfaces.insert(m.name.to_string(), m);
         }
         let dp = Dataplane::from_snapshot(&NetworkSnapshot::new().with_device("r1", r1));
         let issues = ResiliencyScannerQuestion::new()
@@ -2688,7 +2688,7 @@ mod tests {
             n.remote_as = Some(remote);
             n.password = Some(SecretValue::new(pw));
             bgp.neighbors.insert(n.peer_ip, n);
-            d.neutral.routing.bgp_processes.push(bgp);
+            d.neutral.routing_mut().bgp_processes.push(bgp);
             d
         };
         let snap = NetworkSnapshot::new()
@@ -2738,7 +2738,7 @@ mod tests {
         let mut nbr = BgpNeighbor::new(v4_ip("198.51.100.2"));
         nbr.remote_as = Some(65_500);
         bgp.neighbors.insert(nbr.peer_ip, nbr);
-        edge.neutral.routing.bgp_processes.push(bgp);
+        edge.neutral.routing_mut().bgp_processes.push(bgp);
 
         let dp_open =
             Dataplane::from_snapshot(&NetworkSnapshot::new().with_device("edge", edge.clone()));
@@ -2771,7 +2771,7 @@ mod tests {
                 statements: vec![stmt],
             },
         );
-        edge.neutral.routing.bgp_processes[0]
+        edge.neutral.routing_mut().bgp_processes[0]
             .neighbors
             .get_mut(&v4_ip("198.51.100.2"))
             .expect("nbr")

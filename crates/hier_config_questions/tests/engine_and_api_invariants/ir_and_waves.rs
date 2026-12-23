@@ -421,7 +421,6 @@ pub(super) fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) 
     assert!(snat_parts.len() >= 3 && !snat_rem.is_false());
     let (dnat_parts, _) = sym_nat(None, dst, all_v4);
     assert_eq!(dnat_parts.len(), 1);
-    drop(sym_nat);
     for part in &snat_parts {
         let pulled = symbolic_preimage_ipv4(
             &mut arena,
@@ -1723,7 +1722,7 @@ pub(super) fn run_questions_wave3_suite_check() {
     cat.management_mut().copp.host_protect_acl_v4 = Some("system-cpp-police-data".into());
     let mut gi1 = NeutralInterface::new("GigabitEthernet1/0/1");
     gi1.security_mut().ingress_ipv4_acl = Some("MISSING_CUSTOM_ACL".into());
-    cat.interfaces.insert(gi1.name.clone(), gi1);
+    cat.interfaces.insert(gi1.name.to_string(), gi1);
     let cat_snap = snap_from_models([("cat9300", cat)]);
     assert_eq!(
         UndefinedReferencesQuestion::new().execute(&cat_snap).len(),

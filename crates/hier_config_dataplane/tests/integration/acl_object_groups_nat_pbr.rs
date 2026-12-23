@@ -59,20 +59,18 @@ fn build_nested_object_group_config() -> NeutralConfig {
     ] {
         cfg.security_mut().network_object_groups.insert(
             name.to_string(),
-            Arc::new(NetworkObjectGroup {
-                name: name.to_string(),
-                prefixes: vec![v4_pfx(pfx)],
-                ipv6_prefixes: Vec::new(),
-                fqdns: Vec::new(),
-                nested_groups: nested.into_iter().map(String::from).collect(),
-            }),
+            Arc::new(
+                NetworkObjectGroup::new(name.to_string())
+                    .with_prefixes(vec![v4_pfx(pfx)])
+                    .with_nested_groups(nested),
+            ),
         );
     }
     for (name, port, nested) in [("WEB_ALL", 80, "WEB_TLS"), ("WEB_TLS", 443, "WEB_ALL")] {
         cfg.security_mut().service_object_groups.insert(
             name.to_string(),
             Arc::new(ServiceObjectGroup {
-                name: name.to_string(),
+                name: name.to_string().into(),
                 entries: vec![ServiceObjectEntry {
                     protocol: IpProtocol::Tcp,
                     dst_ports: vec![IrPortRange::single(port)],
@@ -308,7 +306,7 @@ fn build_pbr_dataplane() -> Dataplane {
         .security_mut()
         .pbr_policy = Some("PBR_POLICY".into());
     r1.interfaces.get_mut("Gi0/3").expect("Gi0/3").l3_mut().vrf = Some("ALT_VRF".into());
-    r1.routing.static_routes.push(static_ip(
+    r1.routing_mut().static_routes.push(static_ip(
         "ALT_VRF",
         "203.0.113.50/32",
         v4a(198, 51, 100, 10),
@@ -362,7 +360,7 @@ fn build_pbr_dataplane() -> Dataplane {
         .expect("Gi0/1")
         .l3_mut()
         .vrf = Some("ALT_VRF".into());
-    r_pbr.routing.static_routes.push(static_route(
+    r_pbr.routing_mut().static_routes.push(static_route(
         "ALT_VRF",
         "203.0.113.50/32",
         StaticRouteNextHop::NextVrf {
@@ -455,7 +453,7 @@ fn pbr_bypass_tracked_failover_default_nh_tunnel_and_factored_delegation() {
         .security_mut()
         .pbr_policy = Some("PBR_ADV".into());
 
-    r1.routing.track_objects.insert(
+    r1.routing_mut().track_objects.insert(
         10,
         TrackObject::new(
             10,
@@ -465,7 +463,7 @@ fn pbr_bypass_tracked_failover_default_nh_tunnel_and_factored_delegation() {
             },
         ),
     );
-    r1.routing.track_objects.insert(
+    r1.routing_mut().track_objects.insert(
         20,
         TrackObject::new(
             20,

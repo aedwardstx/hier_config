@@ -7,7 +7,7 @@
 //!   implement custom [`fmt::Debug`] that redacts those fields so credentials
 //!   never leak into server logs or diagnostic bundles.
 //! - Keyed HMAC, encryption, and decryption are strictly key-gated: when no
-//!   keyring is configured on [`crate::registry::AppState`], they fail closed
+//!   keyring is configured on `crate::registry::AppState`, they fail closed
 //!   with `403 Forbidden`.
 //! - `encrypt` requires [`Capability::Mutate`] and `decrypt` requires
 //!   [`Capability::Admin`], so both are automatically disabled in `--read-only`

@@ -1,3 +1,4 @@
+#![allow(clippy::assert_is_empty)]
 use hier_config_core::driver::Driver;
 use hier_config_core::models::Platform;
 use hier_config_core::tree::Tree;

@@ -1,3 +1,4 @@
+#![allow(clippy::assert_is_empty)]
 use hier_config_core::arena::NodeId;
 use hier_config_core::models::{
     Dump, DumpLine, Instance, MatchRule, OrderingRule, ParentAllowsDuplicateChildRule,

@@ -205,7 +205,7 @@ pub(crate) fn make_onprem_bgp_router(
     let mut nbr = BgpNeighbor::new(IpAddr::V4(peer_ip));
     nbr.remote_as = Some(peer_asn);
     bgp.neighbors.insert(IpAddr::V4(peer_ip), nbr);
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
 
     NeutralDeviceConfig::from_model(cfg)
 }
@@ -272,7 +272,7 @@ pub(crate) fn onprem_bgp_host_snapshot(
     ] {
         let mut iface = NeutralInterface::new(ifname);
         iface.l3_mut().ipv4_addresses.push(pfx);
-        onprem.interfaces.insert(iface.name.clone(), iface);
+        onprem.interfaces.insert(iface.name.to_string(), iface);
     }
     let mut bgp = BgpProcess::new(router.1);
     bgp.router_id = Some(p2p_pfx.addr());
@@ -281,7 +281,7 @@ pub(crate) fn onprem_bgp_host_snapshot(
     let mut nbr = BgpNeighbor::new(peer_ip);
     nbr.remote_as = Some(peer.1);
     bgp.neighbors.insert(peer_ip, nbr);
-    onprem.routing.bgp_processes.push(bgp);
+    onprem.routing_mut().bgp_processes.push(bgp);
 
     let mut ep = HostEndpoint::new(host.0, "eth0").with_ipv4(host.1.parse().expect("host"));
     ep.gateway_ipv4 = Some(lan_pfx.addr());

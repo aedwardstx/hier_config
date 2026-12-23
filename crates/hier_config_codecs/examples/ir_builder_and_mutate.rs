@@ -189,7 +189,7 @@ fn build_greenfield_leaf() -> Result<NeutralConfig, Box<dyn std::error::Error>> 
             area: 0,
         },
     ];
-    cfg.routing.ospf_processes.push(ospf);
+    cfg.routing_mut().ospf_processes.push(ospf);
 
     let mut bgp = BgpProcess::new(65002);
     bgp.router_id = Some(Ipv4Addr::new(10, 255, 2, 1));
@@ -201,7 +201,7 @@ fn build_greenfield_leaf() -> Result<NeutralConfig, Box<dyn std::error::Error>> 
     neighbor.export_policy = Some("RM_TO_SPINE".to_string());
     neighbor.password = Some(SecretValue::new("bgp-md5-secret-key"));
     bgp.neighbors.insert(peer_ip, neighbor);
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
 
     // Policy: prefix-list + route-policy
     let policy = cfg.policy_mut();
@@ -273,7 +273,7 @@ fn mutate_brownfield_device(device: &mut DeviceConfig) -> Result<(), Box<dyn std
         .insert("Loopback1".to_string(), lo1);
 
     // 3c. Mutate BGP process to add a second spine neighbor
-    if let Some(bgp) = device.neutral.routing.bgp_processes.first_mut() {
+    if let Some(bgp) = device.neutral.routing_mut().bgp_processes.first_mut() {
         let spine2 = IpAddr::V4(Ipv4Addr::new(10, 0, 12, 6));
         let mut peer2 = BgpNeighbor::new(spine2);
         peer2.remote_as = Some(65000);

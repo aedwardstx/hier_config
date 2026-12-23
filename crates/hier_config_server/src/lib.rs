@@ -2,6 +2,7 @@
 //! and MCP server shell backed by [`hier_config_runtime`].
 
 #![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::assert_is_empty))]
 
 pub mod auth;
 pub mod cli;

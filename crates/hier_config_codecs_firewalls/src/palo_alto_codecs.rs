@@ -2600,7 +2600,7 @@ mod tests {
         assert_eq!(model.security_zones().map_or(0, BTreeMap::len), 2);
         assert_eq!(model.zone_policies().len(), 1);
         assert_eq!(model.zone_policies()[0].action, AclAction::Permit);
-        assert_eq!(model.zone_policies()[0].dst_prefixes.len(), 1);
+        assert_eq!(model.zone_policies()[0].dst_prefixes().len(), 1);
         assert_eq!(model.routing.static_routes.len(), 1);
 
         let emitted = emit_palo_alto_set(&model);
@@ -2644,6 +2644,6 @@ mod tests {
         );
         assert_eq!(model.zone_policies().len(), 1);
         assert_eq!(model.zone_policies()[0].action, AclAction::Permit);
-        assert_eq!(model.zone_policies()[0].src_prefixes.len(), 1);
+        assert_eq!(model.zone_policies()[0].src_prefixes().len(), 1);
     }
 }

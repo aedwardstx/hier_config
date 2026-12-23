@@ -77,7 +77,7 @@ fn build_multi_hop_ecmp_dp() -> Dataplane {
     );
     insert_vrf(&mut r1, "tenant");
     r1.interfaces.get_mut("Gi0/2").expect("Gi0/2").l3_mut().vrf = Some("tenant".to_string());
-    r1.routing.static_routes.extend([
+    r1.routing_mut().static_routes.extend([
         static_route(
             "tenant",
             "198.51.100.10/32",
@@ -198,7 +198,7 @@ fn bdd_reachability_arp_failure_dispositions_disjoint_and_exact() {
     for (route, dst_prefix, expected) in cases {
         let mut n1 = model_with_ifaces("node1", &[("iface1", "192.0.2.1/30")]);
         if let Some(r) = route {
-            n1.routing.static_routes.push(r);
+            n1.routing_mut().static_routes.push(r);
         }
         let others: Vec<_> = all.into_iter().filter(|&d| d != expected).collect();
         assert_single_arp_disposition(n1, dst_prefix, expected, &others);
@@ -524,9 +524,11 @@ fn build_pbr_steering_dp() -> Dataplane {
             ],
         },
     );
-    r1.routing
-        .static_routes
-        .push(static_ip("vrf_web", "198.51.100.10/32", v4a(10, 0, 12, 2)));
+    r1.routing_mut().static_routes.push(static_ip(
+        "vrf_web",
+        "198.51.100.10/32",
+        v4a(10, 0, 12, 2),
+    ));
 
     let mut r_web = router_v4(
         "r_web",
@@ -1105,7 +1107,7 @@ fn minesweeper_compare_peer_group_policies_in_and_out() {
         pg.export_policy = Some(exp.into());
         bgp.peer_groups.insert(pg_name.into(), pg);
     }
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
 
     assert!(
         compare_peer_group_policies(&cfg, "TRANSIT_A", "TRANSIT_B", RoutePolicyDirection::In)

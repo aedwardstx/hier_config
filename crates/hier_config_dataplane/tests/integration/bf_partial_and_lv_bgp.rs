@@ -90,7 +90,7 @@ fn configure_l3_vtep(cfg: &mut NeutralConfig, rd: &str, remote_lo: &str, nh: Ipv
     vni.import_rts.insert("65001:50001".to_string());
     vni.export_rts.insert("65001:50001".to_string());
     cfg.overlays_mut().vxlan_vnis.insert(50001, vni);
-    cfg.routing
+    cfg.routing_mut()
         .static_routes
         .push(static_ip(DEFAULT_VRF, remote_lo, nh));
 }
@@ -129,7 +129,7 @@ fn bf_7001_junos_static_route_as_path_export_and_redistribution() {
 
     // Also verify `redistribute_static` into BGP preserves `StaticRoute::as_path`.
     let mut r_redist = r1;
-    r_redist.neutral.routing.bgp_processes[0].redistribute_static = true;
+    r_redist.neutral.routing_mut().bgp_processes[0].redistribute_static = true;
     let dp2 = dataplane_from_devices([("r1", r_redist), ("r3", r3)]);
     assert_eq!(
         bgp_route(&dp2, "r1", "198.51.100.0/24").as_path,

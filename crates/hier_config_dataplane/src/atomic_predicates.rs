@@ -2526,7 +2526,7 @@ mod tests {
     }
 
     fn dual_stack_iface(
-        name: impl Into<String>,
+        name: &str,
         v4: Ipv4Addr,
         v4_len: u8,
         v6: Ipv6Addr,
@@ -2556,7 +2556,7 @@ mod tests {
             spine.interfaces.insert(
                 name.clone(),
                 dual_stack_iface(
-                    name,
+                    &name,
                     Ipv4Addr::new(10, 100, i, 1),
                     30,
                     Ipv6Addr::new(0x2001, 0xdb8, u16::from(i), 0, 0, 0, 0, 1),
@@ -2620,7 +2620,7 @@ mod tests {
                         )),
                     },
                 };
-                leaf.routing.static_routes.push(StaticRoute {
+                leaf.routing_mut().static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.to_string(),
                     prefix: pfx,
                     next_hop: nh,

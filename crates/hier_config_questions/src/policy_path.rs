@@ -1315,8 +1315,8 @@ mod tests {
             let mut rule = ZonePolicyRule::new("allow-https", AclAction::Permit);
             rule.src_zones.insert("trust".to_string());
             rule.dst_zones.insert("untrust".to_string());
-            rule.ip_protocols.push(IpProtocol::Tcp);
-            rule.dst_ports.push(PortRange::single(443));
+            rule.extras_mut().ip_protocols.push(IpProtocol::Tcp);
+            rule.extras_mut().dst_ports.push(PortRange::single(443));
             rule.stateful = true;
             sec.zone_policies.push(Arc::new(rule));
             cfg.security = Some(Arc::new(sec));

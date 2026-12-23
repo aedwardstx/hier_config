@@ -51,7 +51,7 @@ mod direct_rib_parity_tests {
         for &name in passive {
             ospf.passive_interfaces.insert(name.into());
         }
-        cfg.routing.ospf_processes.push(ospf);
+        cfg.routing_mut().ospf_processes.push(ospf);
     }
 
     fn make_static(
@@ -145,7 +145,7 @@ mod direct_rib_parity_tests {
             &[("Loopback0", 0), ("Ethernet1", 0), ("Ethernet2", 0)],
             &["Loopback0"],
         );
-        r1.routing.static_routes.extend([
+        r1.routing_mut().static_routes.extend([
             make_static(
                 v4(198, 51, 100, 0, 24),
                 StaticRouteNextHop::Interface {
@@ -192,7 +192,7 @@ mod direct_rib_parity_tests {
             aggregator: None,
             attribute_policy: None,
         });
-        r1.routing.bgp_processes.push(bgp_r1);
+        r1.routing_mut().bgp_processes.push(bgp_r1);
 
         let mut r2 = NeutralConfig::default();
         add_ifaces(
@@ -357,16 +357,22 @@ mod direct_rib_parity_tests {
                 .push(Ipv6Prefix::new(v6_s.parse().expect("v6"), 64).expect("valid v6 prefix"));
             r1.interfaces.insert(name.into(), iface);
         }
-        r1.routing.eigrp_processes.push(EigrpProcess::new(100));
-        r1.routing.isis_processes.push(IsisProcess::new("CORE"));
-        r1.routing.rip_processes.push(RipProcess::default());
-        r1.routing.ospfv3_processes.push(Ospfv3Process::new("1"));
+        r1.routing_mut()
+            .eigrp_processes
+            .push(EigrpProcess::new(100));
+        r1.routing_mut()
+            .isis_processes
+            .push(IsisProcess::new("CORE"));
+        r1.routing_mut().rip_processes.push(RipProcess::default());
+        r1.routing_mut()
+            .ospfv3_processes
+            .push(Ospfv3Process::new("1"));
         let mut bgp = BgpProcess::new(65001);
         bgp.ipv6_unicast = Some(hier_config_ir::BgpIpv6UnicastConfig {
             redistribute_connected: true,
             ..Default::default()
         });
-        r1.routing.bgp_processes.push(bgp);
+        r1.routing_mut().bgp_processes.push(bgp);
 
         let snapshot = NetworkSnapshot::new().with_device(
             "r1",
@@ -617,7 +623,7 @@ mod direct_rib_parity_tests {
         let mut r1_bgp = BgpProcess::new(65001);
         r1_bgp.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
         add_bgp_nbr(&mut r1_bgp, Ipv4Addr::new(12, 12, 12, 1), 65001).default_originate = true;
-        r1.routing.bgp_processes.push(r1_bgp);
+        r1.routing_mut().bgp_processes.push(r1_bgp);
 
         // r2 (AS 65001): iBGP from r1 with IBGP_IN (set ip next-hop 5.5.5.5, local-pref 300),
         // eBGP from r3 (10.10.10.2).
@@ -634,7 +640,7 @@ mod direct_rib_parity_tests {
         add_bgp_nbr(&mut r2_bgp, Ipv4Addr::new(12, 12, 12, 2), 65001).import_policy =
             Some("IBGP_IN".into());
         add_bgp_nbr(&mut r2_bgp, Ipv4Addr::new(10, 10, 10, 2), 65002);
-        r2.routing.bgp_processes.push(r2_bgp);
+        r2.routing_mut().bgp_processes.push(r2_bgp);
 
         // r3 (AS 65002): eBGP default-originate -> r2 (10.10.10.1)
         let mut r3 = NeutralConfig::new();
@@ -643,7 +649,7 @@ mod direct_rib_parity_tests {
         let mut r3_bgp = BgpProcess::new(65002);
         r3_bgp.router_id = Some(Ipv4Addr::new(3, 3, 3, 3));
         add_bgp_nbr(&mut r3_bgp, Ipv4Addr::new(10, 10, 10, 1), 65001).default_originate = true;
-        r3.routing.bgp_processes.push(r3_bgp);
+        r3.routing_mut().bgp_processes.push(r3_bgp);
 
         let snapshot = NetworkSnapshot::new()
             .with_device("r1", NeutralDeviceConfig::from_model(r1))
@@ -749,14 +755,14 @@ mod direct_rib_parity_tests {
                     });
                     nbr_core.import_policy = Some("RM_STUB_IN".into());
                 }
-                stub_cfg.routing.bgp_processes.push(stub_bgp);
+                stub_cfg.routing_mut().bgp_processes.push(stub_bgp);
                 snapshot = snapshot.with_device(
                     format!("stub-{c}-{s}"),
                     NeutralDeviceConfig::from_model(stub_cfg),
                 );
             }
 
-            cfg.routing.bgp_processes.push(bgp);
+            cfg.routing_mut().bgp_processes.push(bgp);
             snapshot =
                 snapshot.with_device(format!("core-{c}"), NeutralDeviceConfig::from_model(cfg));
         }

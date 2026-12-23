@@ -5,16 +5,16 @@
 //! [`SegmentationReport`]:
 //!
 //! * symbolic, per-family isolation proofs for every ordered zone pair, with
-//!   concrete counterexamples ([`isolation`]),
+//!   concrete counterexamples (`isolation`),
 //! * optional `N-1` failover proofs (PCI DSS 11.4.5 under device/link failure),
 //! * boundary control checks: stateful inspection of conduits, stateless
 //!   `established` masquerades, shared Layer-2 domains, anti-spoofing, deny
-//!   logging and dual-homed hosts ([`controls`]),
+//!   logging and dual-homed hosts (`controls`),
 //! * conduit ledger hygiene (justification, review cadence, TTL, breadth,
-//!   cleartext) and Purdue conduit-legality laws ([`ledger`], [`purdue`]).
+//!   cleartext) and Purdue conduit-legality laws (`ledger`, `purdue`).
 //!
 //! The PCI scope classifier, Scope-Reduction Optimizer, prune pack and signed
-//! evidence bundle build on the same report ([`scope`], [`prune`], [`evidence`]).
+//! evidence bundle build on the same report (`scope`, `prune`, `evidence`).
 
 use std::collections::BTreeSet;
 use std::fmt;

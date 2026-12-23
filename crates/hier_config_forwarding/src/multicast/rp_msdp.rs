@@ -928,7 +928,7 @@ mod tests {
     #[test]
     fn fhr_register_to_anycast_rp_and_msdp_sa_filter_and_split_horizon() {
         let mut fhr = node("fhr", &[("Ethernet0", p4(10, 1, 12, 1, 30))]);
-        fhr.routing.static_routes.push(static_route(
+        fhr.routing_mut().static_routes.push(static_route(
             DEFAULT_VRF,
             p4(10, 255, 0, 1, 32),
             StaticRouteNextHop::Ip {

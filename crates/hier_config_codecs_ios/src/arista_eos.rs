@@ -37,7 +37,7 @@ use std::net::{IpAddr, Ipv4Addr};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AristaEosCodec;
 
-/// Shared static [`AristaEosCodec`] instance registered in [`crate::codec_for_platform`].
+/// Shared static [`AristaEosCodec`] instance registered in `crate::codec_for_platform`.
 pub static ARISTA_EOS_CODEC: AristaEosCodec = AristaEosCodec;
 
 impl PlatformCodec for AristaEosCodec {

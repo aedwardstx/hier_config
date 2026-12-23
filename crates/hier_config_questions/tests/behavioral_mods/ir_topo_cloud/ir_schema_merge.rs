@@ -249,7 +249,10 @@ fn ir_schema_closure_pruning_builders_and_bandwidth() {
     );
 
     let mut og_net = NetworkObjectGroup::new("OG_NET_USED");
-    og_net.nested_groups.push("OG_NET_NESTED".to_string());
+    og_net
+        .extra_mut()
+        .nested_groups
+        .push("OG_NET_NESTED".to_string().into());
     cfg.security_mut()
         .network_object_groups
         .insert("OG_NET_USED", Arc::new(og_net));

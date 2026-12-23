@@ -78,7 +78,7 @@ fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
         "Ethernet0=192.168.1.1/24; Ethernet1=10.0.12.1/30",
         &[],
     );
-    r1.routing
+    r1.routing_mut()
         .static_routes
         .push(static_route_ad1("10.255.0.1/32", v4(10, 0, 12, 2)));
     enable_pim_sparse(&mut r1, &["Ethernet0", "Ethernet1"]);
@@ -95,7 +95,7 @@ fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
 
     let rp_ifs = "Loopback0=10.255.0.1/32; Ethernet1=10.0.12.2/30; Ethernet2=10.0.23.1/30; Ethernet3=10.0.24.1/30";
     let mut rp = router_v4("rp", rp_ifs, &[]);
-    rp.routing
+    rp.routing_mut()
         .static_routes
         .push(static_route_ad1("192.168.1.0/24", v4(10, 0, 12, 1)));
     enable_pim_sparse(&mut rp, &["Ethernet1", "Ethernet2", "Ethernet3"]);
@@ -106,7 +106,7 @@ fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
             name,
             &[("Ethernet1", link_cidr), ("Ethernet0", "192.168.100.1/24")],
         );
-        rx.routing.static_routes.extend([
+        rx.routing_mut().static_routes.extend([
             static_route_ad1("10.255.0.1/32", nh),
             static_route_ad1("192.168.1.0/24", nh),
         ]);
@@ -158,7 +158,7 @@ fn pim_blackhole_boundary_acl_and_l2_snooping_detection() {
         "r2",
         &[("Ethernet1", "10.0.12.2/30"), ("Vlan100", "10.100.0.1/24")],
     );
-    r2.routing
+    r2.routing_mut()
         .static_routes
         .push(static_route_ad1("192.168.1.0/24", v4(10, 0, 12, 1)));
     enable_pim_sparse(&mut r2, &["Vlan100"]);
@@ -281,7 +281,7 @@ fn ng_mvpn_types_1_to_7_umh_and_spmsi_switchover() {
             "CUST_A".into(),
             vpn_vrf("CUST_A", &format!("65001:{octet}"), rt),
         );
-        pe.routing.bgp_processes.push(BgpProcess::new(65001));
+        pe.routing_mut().bgp_processes.push(BgpProcess::new(65001));
         pe.interfaces.get_mut("Ethernet0").expect("e0").l3_mut().vrf = Some("CUST_A".into());
 
         let m = pe.multicast_mut();
@@ -416,7 +416,7 @@ fn mpls_multicast_mldp_rsvp_p2mp_treesid_and_bier_bift() {
     let make_core_node = |name: &str, octet: u8, bfr_id: u16| {
         let lo = Ipv4Addr::new(10, 0, 0, octet);
         let mut cfg = model_with_ifaces(name, &[("Loopback0", &format!("10.0.0.{octet}/32"))]);
-        cfg.routing.bgp_processes.push(BgpProcess::new(65001));
+        cfg.routing_mut().bgp_processes.push(BgpProcess::new(65001));
         let mp = cfg.multicast_mut().mpls_mut();
         mp.mldp_enabled = true;
         mp.mldp_mofrr = true;
@@ -564,7 +564,7 @@ fn failure_mask_activates_rsvp_p2mp_frr_backup_and_bier_failover_without_rebuild
     let make_core_node = |name: &str, octet: u8, bfr_id: u16| {
         let lo = Ipv4Addr::new(10, 0, 0, octet);
         let mut cfg = model_with_ifaces(name, &[("Loopback0", &format!("10.0.0.{octet}/32"))]);
-        cfg.routing.bgp_processes.push(BgpProcess::new(65001));
+        cfg.routing_mut().bgp_processes.push(BgpProcess::new(65001));
         let mp = cfg.multicast_mut().mpls_mut();
         mp.mldp_enabled = true;
         mp.bier_domains.insert(
@@ -780,7 +780,7 @@ fn multicast_trace_honors_ipv4_ipv6_fqdn_object_groups_wildcards_ports_dscp_and_
         "Ethernet1=10.0.12.2/30; Ethernet0=192.168.2.1/24",
         &[],
     );
-    r2.routing
+    r2.routing_mut()
         .static_routes
         .push(static_route_ad1("192.168.1.0/24", v4(10, 0, 12, 1)));
     enable_pim_sparse(&mut r2, &["Ethernet1", "Ethernet0"]);
@@ -801,11 +801,7 @@ fn multicast_trace_honors_ipv4_ipv6_fqdn_object_groups_wildcards_ports_dscp_and_
         .ingress_ipv4_acl = Some("MCAST_EXT_V4".into());
     r2.security_mut().network_object_groups.insert(
         "SRC_FQDN_OG",
-        NetworkObjectGroup {
-            name: "SRC_FQDN_OG".into(),
-            fqdns: vec!["mcast-src.example.com".into()],
-            ..NetworkObjectGroup::default()
-        },
+        NetworkObjectGroup::new("SRC_FQDN_OG").with_fqdns(vec!["mcast-src.example.com"]),
     );
     let mut permit_pim = AclLine::new(AclAction::Permit);
     permit_pim.protocol = IpProtocol::Number(103);

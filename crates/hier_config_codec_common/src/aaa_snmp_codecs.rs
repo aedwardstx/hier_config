@@ -1,6 +1,6 @@
 //! Vendor codec helpers for lowering and rendering AAA login method lists and
-//! SNMP communities into [`NeutralConfig::aaa_login_lists`] and
-//! [`NeutralConfig::snmp_communities`].
+//! SNMP communities into `NeutralConfig::aaa_login_lists` and
+//! `NeutralConfig::snmp_communities`.
 
 use hier_config_core::Tree;
 use hier_config_ir::{

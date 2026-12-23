@@ -276,19 +276,19 @@ mod tests {
             .ipv4_addresses
             .push("10.10.1.1/24".parse().unwrap());
         gi0.security_mut().pbr_policy = Some("PBR_EDGE".into());
-        r1.interfaces.insert(gi0.name.clone(), gi0);
+        r1.interfaces.insert(gi0.name.to_string(), gi0);
 
         let mut gi1 = NeutralInterface::new("GigabitEthernet0/1");
         gi1.l3_mut()
             .ipv4_addresses
             .push("198.51.100.1/30".parse().unwrap());
-        r1.interfaces.insert(gi1.name.clone(), gi1);
+        r1.interfaces.insert(gi1.name.to_string(), gi1);
 
         let mut gi2 = NeutralInterface::new("GigabitEthernet0/2");
         gi2.l3_mut()
             .ipv4_addresses
             .push("198.51.100.5/30".parse().unwrap());
-        r1.interfaces.insert(gi2.name.clone(), gi2);
+        r1.interfaces.insert(gi2.name.to_string(), gi2);
 
         r1.routing_mut().track_objects.insert(
             10,
@@ -360,7 +360,7 @@ mod tests {
             .l3_mut()
             .ipv4_addresses
             .push("198.51.100.6/30".parse().unwrap());
-        isp2.interfaces.insert(isp2_gi.name.clone(), isp2_gi);
+        isp2.interfaces.insert(isp2_gi.name.to_string(), isp2_gi);
 
         let snap = NetworkSnapshot::new()
             .with_device("r1", DeviceConfig::from_neutral(r1))

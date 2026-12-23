@@ -2,6 +2,7 @@
 //! `std::process::Command`.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::assert_is_empty)]
 
 use std::fs;
 use std::path::Path;

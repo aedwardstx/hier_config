@@ -528,7 +528,7 @@ fn rollback_stage_to_answer_value(stage: &CryptoRollbackStage) -> AnswerValue {
     AnswerValue::Map(map)
 }
 
-/// Combined structured output of [`CryptoPostureQuestion::execute_result`],
+/// Combined structured output of `CryptoPostureQuestion::execute_result`,
 /// pairing all cryptographic hygiene findings with their synthesized
 /// peer-coordinated and single-device upgrade & rollback plans.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -343,14 +343,14 @@ fn flags_bgp_ospf_isis_eigrp_and_fhrp_weak_or_missing_auth() {
     nbr_md5.remote_as = Some(65_003);
     nbr_md5.password = Some(SecretValue::new("bgp-md5-key"));
     bgp.neighbors.insert(nbr_md5.peer_ip, nbr_md5);
-    r1.neutral.routing.bgp_processes.push(bgp);
+    r1.neutral.routing_mut().bgp_processes.push(bgp);
 
     r1.neutral
-        .routing
+        .routing_mut()
         .ospf_processes
         .push(OspfProcess::new("1"));
     r1.neutral
-        .routing
+        .routing_mut()
         .eigrp_processes
         .push(EigrpProcess::new(100));
 
@@ -497,7 +497,7 @@ fn compliance_profile_and_min_severity_filtering() {
     nbr.remote_as = Some(65_002);
     nbr.password = Some(SecretValue::new("md5secret"));
     bgp.neighbors.insert(nbr.peer_ip, nbr);
-    r1.neutral.routing.bgp_processes.push(bgp);
+    r1.neutral.routing_mut().bgp_processes.push(bgp);
 
     // MACsec 128-bit -> [CNSA-2.0-PQC] only (Low)
     r1.residual = residual_from_cli("mka policy CORP_MKA\n  macsec-cipher-suite gcm-aes-128\n");
@@ -838,7 +838,7 @@ fn synthesizes_peer_coordinated_bgp_fhrp_macsec_and_multi_vendor_dialects() {
     nbr1.remote_as = Some(65_002);
     nbr1.password = Some(SecretValue::new("old-md5"));
     bgp1.neighbors.insert(nbr1.peer_ip, nbr1);
-    r1.neutral.routing.bgp_processes.push(bgp1);
+    r1.neutral.routing_mut().bgp_processes.push(bgp1);
 
     let mut r2 = dev("r2");
     r2.residual = residual_for_platform(
@@ -862,7 +862,7 @@ fn synthesizes_peer_coordinated_bgp_fhrp_macsec_and_multi_vendor_dialects() {
     nbr2.remote_as = Some(65_001);
     nbr2.password = Some(SecretValue::new("old-md5"));
     bgp2.neighbors.insert(nbr2.peer_ip, nbr2);
-    r2.neutral.routing.bgp_processes.push(bgp2);
+    r2.neutral.routing_mut().bgp_processes.push(bgp2);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", r1)

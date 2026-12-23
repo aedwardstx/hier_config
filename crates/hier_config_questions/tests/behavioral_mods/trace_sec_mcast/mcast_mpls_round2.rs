@@ -1371,27 +1371,27 @@ fn b90_round2_firewall_zone_bdd_acls_isdb_and_services() {
     let mut r1 = ZonePolicyRule::new("acl-or-rule", AclAction::Permit)
         .with_src_zone("trust")
         .with_dst_zone("untrust");
-    r1.match_ipv4_acls = vec!["Z-ACL-V4".into()];
-    r1.match_ipv6_acls = vec!["Z-ACL-V6".into()];
+    r1.extras_mut().match_ipv4_acls = vec!["Z-ACL-V4".into()];
+    r1.extras_mut().match_ipv6_acls = vec!["Z-ACL-V6".into()];
     r1.match_all_selectors = false;
 
     let mut r2 = ZonePolicyRule::new("acl-and-both-af", AclAction::Permit)
         .with_src_zone("trust")
         .with_dst_zone("untrust");
-    r2.match_ipv4_acls = vec!["Z-ACL-V4".into()];
-    r2.match_ipv6_acls = vec!["Z-ACL-V6".into()];
+    r2.extras_mut().match_ipv4_acls = vec!["Z-ACL-V4".into()];
+    r2.extras_mut().match_ipv6_acls = vec!["Z-ACL-V6".into()];
     r2.match_all_selectors = true;
 
     let mut r3 = ZonePolicyRule::new("isdb-and-apps", AclAction::Permit)
         .with_src_zone("trust")
         .with_dst_zone("untrust");
-    r3.internet_services = str_set(&["SaaS-Cloud"]);
+    r3.extras_mut().internet_services = str_set(&["SaaS-Cloud"]);
     r3.applications = str_set(&["dns", "https", "APP-SVC-GRP"]);
 
     let mut r4 = ZonePolicyRule::new("acl-and-missing", AclAction::Permit)
         .with_src_zone("trust")
         .with_dst_zone("untrust");
-    r4.match_ipv4_acls = vec!["NO-SUCH-ACL".into()];
+    r4.extras_mut().match_ipv4_acls = vec!["NO-SUCH-ACL".into()];
     r4.match_all_selectors = true;
 
     fw.security_mut().zone_policies.extend([

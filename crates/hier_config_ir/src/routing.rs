@@ -2021,7 +2021,7 @@ pub fn ipv6_acl_matches_route_prefix(
 }
 
 /// Reserved ASN (`0`, RFC 7607) treated as an inline [`AsExpr::AutoAs`] placeholder
-/// inside [`RoutePolicyStatement::set_as_path_prepend`] and `set_as_path_replace_all`.
+/// inside `RoutePolicyStatement::set_as_path_prepend` and `set_as_path_replace_all`.
 pub const AUTO_AS_PLACEHOLDER: u32 = 0;
 
 /// Deterministic fallback local ASN when `AutoAs` / `LocalAs` is evaluated without

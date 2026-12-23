@@ -897,7 +897,7 @@ router bgp 65001
    allowas-in
 ";
     let mut xr_low = lower_raw(Platform::CiscoXr, xr_edge);
-    xr_low.neutral.routing.track_objects.insert(
+    xr_low.neutral.routing_mut().track_objects.insert(
         99,
         hier_config_ir::TrackObject::new(
             99,

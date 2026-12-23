@@ -63,11 +63,11 @@ fn translate_rewrites_all_interface_references() {
     // Define interfaces.
     let mut lo0 = NeutralInterface::new("Loopback0");
     lo0.l3_mut().ipv4_addresses.push(pfx4(10, 255, 0, 1, 32));
-    model.interfaces.insert(lo0.name.clone(), lo0);
+    model.interfaces.insert(lo0.name.to_string(), lo0);
 
     let mut po1 = NeutralInterface::new("Port-Channel1");
     po1.l3_mut().ipv4_addresses.push(pfx4(10, 0, 1, 1, 30));
-    model.interfaces.insert(po1.name.clone(), po1);
+    model.interfaces.insert(po1.name.to_string(), po1);
 
     let mut gi1 = NeutralInterface::new("GigabitEthernet0/1");
     gi1.set_bundle_id("Port-Channel1");
@@ -82,11 +82,11 @@ fn translate_rewrites_all_interface_references() {
         source_interface: Some("Loopback0".to_string()),
         vrf: None,
     });
-    model.interfaces.insert(gi1.name.clone(), gi1);
+    model.interfaces.insert(gi1.name.to_string(), gi1);
 
     let mut gi2 = NeutralInterface::new("GigabitEthernet0/2");
     gi2.l3_mut().ipv4_addresses.push(pfx4(10, 0, 2, 1, 30));
-    model.interfaces.insert(gi2.name.clone(), gi2);
+    model.interfaces.insert(gi2.name.to_string(), gi2);
 
     // Switching: VLAN 10, MLAG, LLDP, transparent bridges.
     let sw = model.switching_mut();
@@ -118,13 +118,13 @@ fn translate_rewrites_all_interface_references() {
     ));
 
     // Routing: static routes, BGP, OSPF, OSPFv3, IS-IS, EIGRP, RIP, track, multicast.
-    model.routing.static_routes.push(StaticRoute::new(
+    model.routing_mut().static_routes.push(StaticRoute::new(
         IpPrefix::V4(pfx4(198, 51, 100, 0, 24)),
         StaticRouteNextHop::Interface {
             interface: "GigabitEthernet0/1".to_string(),
         },
     ));
-    model.routing.static_routes.push(StaticRoute::new(
+    model.routing_mut().static_routes.push(StaticRoute::new(
         IpPrefix::V4(pfx4(203, 0, 113, 0, 24)),
         StaticRouteNextHop::InterfaceAndIp {
             interface: "GigabitEthernet0/2".to_string(),
@@ -150,7 +150,7 @@ fn translate_rewrites_all_interface_references() {
             enabled: Some(true),
         },
     );
-    model.routing.bgp_processes.push(bgp);
+    model.routing_mut().bgp_processes.push(bgp);
 
     let mut ospf = OspfProcess::new("1");
     ospf.passive_interfaces.insert("Loopback0".to_string());
@@ -181,7 +181,7 @@ fn translate_rewrites_all_interface_references() {
     adv.ospf_cost_fallback
         .insert("GigabitEthernet0/1".to_string(), (50, None));
     ospf.advanced = Some(Box::new(adv));
-    model.routing.ospf_processes.push(ospf);
+    model.routing_mut().ospf_processes.push(ospf);
 
     let mut ospfv3 = Ospfv3Process::new("1");
     ospfv3.passive_interfaces.insert("Loopback0".to_string());
@@ -189,28 +189,28 @@ fn translate_rewrites_all_interface_references() {
         "GigabitEthernet0/1".to_string(),
         Ospfv3InterfaceConfig::new("1", 0),
     );
-    model.routing.ospfv3_processes.push(ospfv3);
+    model.routing_mut().ospfv3_processes.push(ospfv3);
 
     let mut isis = IsisProcess::new("CORE");
     isis.passive_interfaces.insert("Loopback0".to_string());
     isis.active_interfaces
         .insert("GigabitEthernet0/1".to_string());
-    model.routing.isis_processes.push(isis);
+    model.routing_mut().isis_processes.push(isis);
 
     let mut eigrp = EigrpProcess::new(100);
     eigrp.passive_interfaces.insert("Loopback0".to_string());
     eigrp
         .active_interfaces
         .insert("GigabitEthernet0/1".to_string());
-    model.routing.eigrp_processes.push(eigrp);
+    model.routing_mut().eigrp_processes.push(eigrp);
 
     let mut rip = RipProcess::new();
     rip.passive_interfaces.insert("Loopback0".to_string());
     rip.active_interfaces
         .insert("GigabitEthernet0/1".to_string());
-    model.routing.rip_processes.push(rip);
+    model.routing_mut().rip_processes.push(rip);
 
-    model.routing.track_objects.insert(
+    model.routing_mut().track_objects.insert(
         1,
         TrackObject::new(
             1,
@@ -244,7 +244,7 @@ fn translate_rewrites_all_interface_references() {
         holdtime_secs: None,
     });
     vrf_mc.rp_config.auto_rp_mapping_agent = Some("Loopback0".to_string());
-    model.routing.multicast = Some(Box::new(mcast));
+    model.routing_mut().multicast = Some(Box::new(mcast));
 
     // Security: security zones & NAT rules.
     let sec = model.security_mut();
@@ -486,7 +486,7 @@ fn translate_rewrites_all_vrf_references() {
         source_interface: None,
         vrf: Some("CORP_OLD".to_string()),
     });
-    model.interfaces.insert(gi1.name.clone(), gi1);
+    model.interfaces.insert(gi1.name.to_string(), gi1);
 
     model.switching_mut().mlag = Some(MlagDomain {
         domain_id: "10".to_string(),
@@ -501,36 +501,36 @@ fn translate_rewrites_all_vrf_references() {
         },
     );
     sr.vrf = "CORP_OLD".to_string();
-    model.routing.static_routes.push(sr);
+    model.routing_mut().static_routes.push(sr);
 
     let mut bgp = BgpProcess::new(65001);
     bgp.vrf = "CORP_OLD".to_string();
     let mut nbr = BgpNeighbor::new(v4(10, 10, 1, 2));
     nbr.session_vrf = Some("DMZ_OLD".to_string());
     bgp.neighbors.insert(nbr.peer_ip, nbr);
-    model.routing.bgp_processes.push(bgp);
+    model.routing_mut().bgp_processes.push(bgp);
 
     let mut ospf = OspfProcess::new("1");
     ospf.vrf = "CORP_OLD".to_string();
-    model.routing.ospf_processes.push(ospf);
+    model.routing_mut().ospf_processes.push(ospf);
 
     let mut ospfv3 = Ospfv3Process::new("1");
     ospfv3.vrf = "CORP_OLD".to_string();
-    model.routing.ospfv3_processes.push(ospfv3);
+    model.routing_mut().ospfv3_processes.push(ospfv3);
 
     let mut isis = IsisProcess::new("CORE");
     isis.vrf = "CORP_OLD".to_string();
-    model.routing.isis_processes.push(isis);
+    model.routing_mut().isis_processes.push(isis);
 
     let mut eigrp = EigrpProcess::new(100);
     eigrp.vrf = "CORP_OLD".to_string();
-    model.routing.eigrp_processes.push(eigrp);
+    model.routing_mut().eigrp_processes.push(eigrp);
 
     let mut rip = RipProcess::new();
     rip.vrf = "CORP_OLD".to_string();
-    model.routing.rip_processes.push(rip);
+    model.routing_mut().rip_processes.push(rip);
 
-    model.routing.track_objects.insert(
+    model.routing_mut().track_objects.insert(
         2,
         TrackObject::new(
             2,
@@ -543,7 +543,7 @@ fn translate_rewrites_all_vrf_references() {
 
     let mut mcast = MulticastConfig::default();
     mcast.vrf_mut("CORP_OLD").enabled = true;
-    model.routing.multicast = Some(Box::new(mcast));
+    model.routing_mut().multicast = Some(Box::new(mcast));
 
     model.security_mut().nat_rules.push(NatRule {
         name: "NAT_VRF".to_string(),
@@ -836,18 +836,15 @@ fn translate_rewrites_all_named_structures_via_structure_map() {
         let sec = model.security_mut();
         sec.network_object_groups.insert(
             "OG_NET_OLD",
-            Arc::new(NetworkObjectGroup {
-                name: "OG_NET_OLD".to_string(),
-                prefixes: vec![pfx4(10, 1, 0, 0, 16)],
-                ipv6_prefixes: Vec::new(),
-                fqdns: Vec::new(),
-                nested_groups: Vec::new(),
-            }),
+            Arc::new(
+                NetworkObjectGroup::new("OG_NET_OLD".to_string())
+                    .with_prefixes(vec![pfx4(10, 1, 0, 0, 16)]),
+            ),
         );
         sec.service_object_groups.insert(
             "OG_SVC_OLD",
             Arc::new(ServiceObjectGroup {
-                name: "OG_SVC_OLD".to_string(),
+                name: "OG_SVC_OLD".to_string().into(),
                 entries: Vec::new(),
                 nested_groups: Vec::new(),
             }),
@@ -901,8 +898,14 @@ fn translate_rewrites_all_named_structures_via_structure_map() {
         let mut zrule = ZonePolicyRule::new("ZPOL1", AclAction::Permit)
             .with_src_zone("ZONE_OLD")
             .with_src_object_group("OG_NET_OLD");
-        zrule.match_ipv4_acls.push("ACL4_OLD".to_string());
-        zrule.match_ipv6_acls.push("ACL6_OLD".to_string());
+        zrule
+            .extras_mut()
+            .match_ipv4_acls
+            .push("ACL4_OLD".to_string());
+        zrule
+            .extras_mut()
+            .match_ipv6_acls
+            .push("ACL6_OLD".to_string());
         sec.zone_policies.push(Arc::new(zrule));
     }
 
@@ -950,7 +953,7 @@ fn translate_rewrites_all_named_structures_via_structure_map() {
         svc.qos_policy_maps.insert("PM_OLD".to_string(), pm);
     }
 
-    model.routing.bfd_profiles.insert(
+    model.routing_mut().bfd_profiles.insert(
         "BFD_OLD".to_string(),
         BfdProfile {
             name: "BFD_OLD".to_string(),
@@ -973,7 +976,7 @@ fn translate_rewrites_all_named_structures_via_structure_map() {
         profile: Some("BFD_OLD".to_string()),
         ..Default::default()
     });
-    model.interfaces.insert(iface.name.clone(), iface);
+    model.interfaces.insert(iface.name.to_string(), iface);
 
     let mut vrf = NeutralVrf::new("V1");
     vrf.leak_policy = Some(Box::new(VrfLeakConfig {
@@ -997,7 +1000,7 @@ fn translate_rewrites_all_named_structures_via_structure_map() {
             advertise_when_exists: true,
         });
     bgp.neighbors.insert(nbr.peer_ip, nbr);
-    model.routing.bgp_processes.push(bgp);
+    model.routing_mut().bgp_processes.push(bgp);
 
     let mut ospf = OspfProcess::new("1");
     let mut adv = OspfAdvancedConfig::default();
@@ -1014,7 +1017,7 @@ fn translate_rewrites_all_named_structures_via_structure_map() {
         ..Default::default()
     });
     ospf.advanced = Some(Box::new(adv));
-    model.routing.ospf_processes.push(ospf);
+    model.routing_mut().ospf_processes.push(ospf);
 
     let mut isis = IsisProcess::new("CORE");
     isis.redistributions.push(IsisRedistributeRule {
@@ -1031,7 +1034,7 @@ fn translate_rewrites_all_named_structures_via_structure_map() {
         acl: Some("ACL4_OLD".to_string()),
         address_family: Default::default(),
     });
-    model.routing.isis_processes.push(isis);
+    model.routing_mut().isis_processes.push(isis);
 
     let mut mgmt = ManagementConfig::default();
     mgmt.access.ssh = Some(SshServiceConfig {
@@ -1173,8 +1176,8 @@ fn translate_rewrites_all_named_structures_via_structure_map() {
             .src_object_groups
             .contains("OG_NET_NEW")
     );
-    assert_eq!(sec.zone_policies[0].match_ipv4_acls, vec!["ACL4_NEW"]);
-    assert_eq!(sec.zone_policies[0].match_ipv6_acls, vec!["ACL6_NEW"]);
+    assert_eq!(sec.zone_policies[0].match_ipv4_acls(), vec!["ACL4_NEW"]);
+    assert_eq!(sec.zone_policies[0].match_ipv6_acls(), vec!["ACL6_NEW"]);
 
     assert!(
         n.overlays
@@ -1320,7 +1323,7 @@ fn strict_mode_validates_ipv6_management_acls_and_structure_graph() {
     let mut iface = NeutralInterface::new("GigabitEthernet0/1");
     iface.l3_mut().ipv4_addresses.push(pfx4(192, 0, 2, 1, 30));
     iface.security_mut().ingress_ipv4_acl = Some("UNDEFINED_IFACE_ACL".to_string());
-    m_dangling.interfaces.insert(iface.name.clone(), iface);
+    m_dangling.interfaces.insert(iface.name.to_string(), iface);
 
     let err =
         translate_device(&make_device(m_dangling.clone()), &spec, RenderMode::Strict).unwrap_err();

@@ -2,6 +2,7 @@
 //! BMP store, VPN route tables, and VRF route leaking primitives for `hier_config`.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::assert_is_empty))]
 
 pub(crate) use hier_config_symbolic::{bdd, header_space, ip_family};
 

@@ -1,6 +1,7 @@
 //! Consolidated integration test harness for `hier_config_viz`.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::assert_is_empty)]
 
 mod canvas_layout;
 mod flow_overlay_and_unfold;

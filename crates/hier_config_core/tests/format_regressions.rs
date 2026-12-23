@@ -1,3 +1,4 @@
+#![allow(clippy::assert_is_empty)]
 use hier_config_core::formats::{FormatError, to_gnmi_json, to_netconf_xml, to_xml};
 use hier_config_core::{Platform, Tree};
 

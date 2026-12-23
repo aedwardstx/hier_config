@@ -132,7 +132,7 @@ fn panorama_raw_xml_ha_app_groups_and_per_vsys_device_groups_8620_7698_5910() {
     assert!(ha_devices.contains_key("pa-branch-only"));
     let fw = &ha_devices["pa-multi-fw"].neutral;
     assert_eq!(
-        fw.security.as_deref().unwrap().network_object_groups["CORP-SUBNET"].prefixes,
+        fw.security.as_deref().unwrap().network_object_groups["CORP-SUBNET"].prefixes_vec(),
         vec!["10.20.0.0/16".parse().expect("cidr")]
     );
 }
@@ -572,15 +572,18 @@ set network logical-router lr-corp vrf vrf-corp bgp policy import rules r1-allow
 ";
     let model = parse_palo_alto_config(panos_cfg);
     let grp = &model.security.as_deref().unwrap().network_object_groups["HYBRID_GRP"];
-    assert_eq!(grp.prefixes, vec!["10.50.0.0/16".parse().expect("v4")]);
     assert_eq!(
-        grp.ipv6_prefixes,
+        grp.prefixes_vec(),
+        vec!["10.50.0.0/16".parse().expect("v4")]
+    );
+    assert_eq!(
+        grp.ipv6_prefixes(),
         vec![
             "2001:db8:100::/48".parse().expect("v6 shared"),
             "2001:db8:200::/48".parse().expect("v6 local override"),
         ]
     );
-    assert_eq!(model.zone_policies()[0].src_prefixes.len(), 3);
+    assert_eq!(model.zone_policies()[0].src_prefixes().len(), 3);
 
     let emitted = emit_palo_alto_set(&model);
     assert!(emitted.contains("rulebase security rules allow-hybrid source ["));
@@ -589,8 +592,8 @@ set network logical-router lr-corp vrf vrf-corp bgp policy import rules r1-allow
     assert!(emitted.contains("policy import rules"));
     let reparsed = parse_palo_alto_config(&emitted);
     assert_eq!(
-        reparsed.zone_policies()[0].src_prefixes,
-        model.zone_policies()[0].src_prefixes
+        reparsed.zone_policies()[0].src_prefixes(),
+        model.zone_policies()[0].src_prefixes()
     );
     assert_eq!(reparsed.nat_rules().len(), 1);
     assert_eq!(reparsed.routing.bgp_processes.len(), 1);

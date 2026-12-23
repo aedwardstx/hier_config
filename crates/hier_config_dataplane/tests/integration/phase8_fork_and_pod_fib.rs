@@ -79,7 +79,7 @@ fn build_two_pod_snapshot() -> NetworkSnapshot {
         "Ethernet2".to_string(),
         routed_iface("Ethernet2", "10.1.13.1/30", None),
     );
-    a1.routing.ospf_processes.push(ospf_process(
+    a1.routing_mut().ospf_processes.push(ospf_process(
         "10.0.0.1",
         &["10.0.0.1/32", "10.1.12.0/30", "10.1.13.0/30"],
     ));
@@ -95,8 +95,10 @@ fn build_two_pod_snapshot() -> NetworkSnapshot {
         IpAddr::V4(parse_v4("10.1.13.2")),
         bgp_nbr(IpAddr::V4(parse_v4("10.1.13.2")), 65103),
     );
-    a1.routing.bgp_processes.push(bgp_a1);
-    a1.routing.static_routes.push(null_static("10.100.1.0/24"));
+    a1.routing_mut().bgp_processes.push(bgp_a1);
+    a1.routing_mut()
+        .static_routes
+        .push(null_static("10.100.1.0/24"));
 
     let mut a2 = NeutralConfig::new();
     a2.interfaces.insert(
@@ -111,7 +113,7 @@ fn build_two_pod_snapshot() -> NetworkSnapshot {
         "Ethernet2".to_string(),
         routed_iface("Ethernet2", "10.1.23.1/30", None),
     );
-    a2.routing.ospf_processes.push(ospf_process(
+    a2.routing_mut().ospf_processes.push(ospf_process(
         "10.0.0.2",
         &["10.0.0.2/32", "10.1.12.0/30", "10.1.23.0/30"],
     ));
@@ -127,8 +129,10 @@ fn build_two_pod_snapshot() -> NetworkSnapshot {
         IpAddr::V4(parse_v4("10.1.23.2")),
         bgp_nbr(IpAddr::V4(parse_v4("10.1.23.2")), 65103),
     );
-    a2.routing.bgp_processes.push(bgp_a2);
-    a2.routing.static_routes.push(null_static("10.100.2.0/24"));
+    a2.routing_mut().bgp_processes.push(bgp_a2);
+    a2.routing_mut()
+        .static_routes
+        .push(null_static("10.100.2.0/24"));
 
     let mut a3 = NeutralConfig::new();
     a3.interfaces.insert(
@@ -143,7 +147,7 @@ fn build_two_pod_snapshot() -> NetworkSnapshot {
         "Ethernet2".to_string(),
         routed_iface("Ethernet2", "10.1.23.2/30", None),
     );
-    a3.routing.ospf_processes.push(ospf_process(
+    a3.routing_mut().ospf_processes.push(ospf_process(
         "10.0.0.3",
         &["10.0.0.3/32", "10.1.13.0/30", "10.1.23.0/30"],
     ));
@@ -159,8 +163,10 @@ fn build_two_pod_snapshot() -> NetworkSnapshot {
         IpAddr::V4(parse_v4("10.1.23.1")),
         bgp_nbr(IpAddr::V4(parse_v4("10.1.23.1")), 65102),
     );
-    a3.routing.bgp_processes.push(bgp_a3);
-    a3.routing.static_routes.push(null_static("10.100.3.0/24"));
+    a3.routing_mut().bgp_processes.push(bgp_a3);
+    a3.routing_mut()
+        .static_routes
+        .push(null_static("10.100.3.0/24"));
 
     // Pod B: b1, b2 (completely disconnected from Pod A)
     let mut b1 = NeutralConfig::new();
@@ -172,7 +178,7 @@ fn build_two_pod_snapshot() -> NetworkSnapshot {
         "Ethernet1".to_string(),
         routed_iface("Ethernet1", "10.2.12.1/30", None),
     );
-    b1.routing
+    b1.routing_mut()
         .ospf_processes
         .push(ospf_process("10.2.0.1", &["10.2.0.1/32", "10.2.12.0/30"]));
     let mut pod_b_proc1 = BgpProcess::new(65201);
@@ -184,8 +190,10 @@ fn build_two_pod_snapshot() -> NetworkSnapshot {
         IpAddr::V4(parse_v4("10.2.12.2")),
         bgp_nbr(IpAddr::V4(parse_v4("10.2.12.2")), 65202),
     );
-    b1.routing.bgp_processes.push(pod_b_proc1);
-    b1.routing.static_routes.push(null_static("10.200.1.0/24"));
+    b1.routing_mut().bgp_processes.push(pod_b_proc1);
+    b1.routing_mut()
+        .static_routes
+        .push(null_static("10.200.1.0/24"));
 
     let mut b2 = NeutralConfig::new();
     b2.interfaces.insert(
@@ -196,7 +204,7 @@ fn build_two_pod_snapshot() -> NetworkSnapshot {
         "Ethernet1".to_string(),
         routed_iface("Ethernet1", "10.2.12.2/30", None),
     );
-    b2.routing
+    b2.routing_mut()
         .ospf_processes
         .push(ospf_process("10.2.0.2", &["10.2.0.2/32", "10.2.12.0/30"]));
     let mut pod_b_proc2 = BgpProcess::new(65202);
@@ -208,8 +216,10 @@ fn build_two_pod_snapshot() -> NetworkSnapshot {
         IpAddr::V4(parse_v4("10.2.12.1")),
         bgp_nbr(IpAddr::V4(parse_v4("10.2.12.1")), 65201),
     );
-    b2.routing.bgp_processes.push(pod_b_proc2);
-    b2.routing.static_routes.push(null_static("10.200.2.0/24"));
+    b2.routing_mut().bgp_processes.push(pod_b_proc2);
+    b2.routing_mut()
+        .static_routes
+        .push(null_static("10.200.2.0/24"));
 
     snap = snap
         .with_device("a1", from_model(a1))
@@ -396,7 +406,7 @@ fn fork_with_snapshot_link_down_lazy_and_unicast_lazy_parity_and_arena_inheritan
         .get_mut("a1")
         .unwrap()
         .neutral
-        .routing
+        .routing_mut()
         .static_routes
         .push(null_static("198.51.100.0/24"));
     let forked_static = base_dp.fork_with_snapshot_unicast_lazy(&static_snap);
@@ -453,7 +463,7 @@ fn build_evpn_clos_pod(
                 bgp_nbr(IpAddr::V4(leaf_ip), 65100 + u32::try_from(l).unwrap()),
             );
         }
-        spine.routing.bgp_processes.push(bgp);
+        spine.routing_mut().bgp_processes.push(bgp);
         snap = snap.with_device(format!("spine{}", s + 1), from_model(spine));
     }
 
@@ -489,7 +499,7 @@ fn build_evpn_clos_pod(
             bgp.neighbors
                 .insert(IpAddr::V4(s_ip), bgp_nbr(IpAddr::V4(s_ip), 65000));
         }
-        leaf.routing.bgp_processes.push(bgp);
+        leaf.routing_mut().bgp_processes.push(bgp);
 
         for t in 0..num_vrfs {
             let vrf_name = format!("TENANT_{t:02}");
@@ -653,18 +663,18 @@ fn pod_fib_fail_closed_on_asymmetric_leaf_and_bdd_zero_clone_parity() {
         .push(Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1), 48).unwrap());
     cfg.interfaces.insert("Ethernet1".to_string(), eth1);
     cfg.interfaces.insert("Vlan10".to_string(), vlan10);
-    cfg.routing.static_routes.push(StaticRoute::new(
+    cfg.routing_mut().static_routes.push(StaticRoute::new(
         IpPrefix::V4(v4_pfx("0.0.0.0/0")),
         StaticRouteNextHop::InterfaceAndIp {
             interface: "Ethernet1".to_string(),
             address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
         },
     ));
-    cfg.routing.static_routes.push(StaticRoute::new(
+    cfg.routing_mut().static_routes.push(StaticRoute::new(
         IpPrefix::V4(v4_pfx("10.0.0.0/16")),
         StaticRouteNextHop::Discard,
     ));
-    cfg.routing.static_routes.push(StaticRoute::new(
+    cfg.routing_mut().static_routes.push(StaticRoute::new(
         IpPrefix::V6(Ipv6Prefix::new(Ipv6Addr::UNSPECIFIED, 0).unwrap()),
         StaticRouteNextHop::InterfaceAndIp {
             interface: "Ethernet1".to_string(),

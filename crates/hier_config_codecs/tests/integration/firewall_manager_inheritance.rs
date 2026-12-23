@@ -68,8 +68,8 @@ fn panorama_multi_level_rulebase_evaluation_order() {
             "shared-pre-block-bad", "region-us-pre-allow-https", "branch-pre-allow-app",
             "local-allow-mgmt", "branch-post-catchall", "region-us-post-log-drop", "shared-post-default-deny",
         ];
-        app_rule.action => AclAction::Permit; app_rule.ip_protocols => vec![IpProtocol::Tcp];
-        app_rule.dst_ports => vec![PortRange::new(9443, 9443).expect("port 9443")];
+        app_rule.action => AclAction::Permit; app_rule.ip_protocols() => vec![IpProtocol::Tcp];
+        app_rule.dst_ports() => vec![PortRange::new(9443, 9443).expect("port 9443")];
         svc_group(&cfg.neutral, "SVC_APP").entries[0].dst_ports => vec![PortRange::single(9443)];
         cfg.neutral.interfaces["ethernet1/1"].ipv4_addresses() => vec![v4_pfx("203.0.113.1/24")];
         cfg.neutral.routing.static_routes.len() => 1;
@@ -89,11 +89,11 @@ fn panorama_object_shadowing_does_not_mutate_sibling_device_groups() {
         .find(|r| r.name == "sibling-pre-allow")
         .expect("sibling");
     assert_eqs!(
-        net_group(&branch.neutral, "CORP_NET").prefixes => vec![v4_pfx("203.0.113.0/24")];
-        net_group(&branch.neutral, "TRUSTED_NETS").prefixes => vec![v4_pfx("203.0.113.0/24"), v4_pfx("203.0.113.53/32")];
-        net_group(&sibling.neutral, "CORP_NET").prefixes => vec![v4_pfx("198.51.100.0/24")];
-        sibling_rule.src_prefixes => vec![ip_pfx("198.51.100.0/24")];
-        net_group(&all["fw-local-override"].neutral, "CORP_NET").prefixes => vec![v4_pfx("192.0.2.128/25")];
+        net_group(&branch.neutral, "CORP_NET").prefixes_vec() => vec![v4_pfx("203.0.113.0/24")];
+        net_group(&branch.neutral, "TRUSTED_NETS").prefixes_vec() => vec![v4_pfx("203.0.113.0/24"), v4_pfx("203.0.113.53/32")];
+        net_group(&sibling.neutral, "CORP_NET").prefixes_vec() => vec![v4_pfx("198.51.100.0/24")];
+        sibling_rule.src_prefixes() => vec![ip_pfx("198.51.100.0/24")];
+        net_group(&all["fw-local-override"].neutral, "CORP_NET").prefixes_vec() => vec![v4_pfx("192.0.2.128/25")];
     );
 }
 
@@ -199,11 +199,11 @@ fn fortimanager_adom_header_package_footer_order_and_dynamic_mappings() {
     );
     assert_eqs!(
         names(&site1.neutral) => expected; names(&site2.neutral) => expected;
-        net_group(&site1.neutral, "LAN_NET").prefixes => vec![v4_pfx("192.0.2.0/24")];
-        net_group(&site2.neutral, "LAN_NET").prefixes => vec![v4_pfx("198.51.100.0/24")];
-        s1_https.src_prefixes => vec![ip_pfx("192.0.2.0/24")];
-        s2_https.src_prefixes => vec![ip_pfx("198.51.100.0/24")];
-        s1_https.ip_protocols => vec![IpProtocol::Tcp]; s1_https.dst_ports => vec![PortRange::single(443)];
+        net_group(&site1.neutral, "LAN_NET").prefixes_vec() => vec![v4_pfx("192.0.2.0/24")];
+        net_group(&site2.neutral, "LAN_NET").prefixes_vec() => vec![v4_pfx("198.51.100.0/24")];
+        s1_https.src_prefixes() => vec![ip_pfx("192.0.2.0/24")];
+        s2_https.src_prefixes() => vec![ip_pfx("198.51.100.0/24")];
+        s1_https.ip_protocols() => vec![IpProtocol::Tcp]; s1_https.dst_ports() => vec![PortRange::single(443)];
         site1.neutral.routing.static_routes.len() => 1;
     );
 }

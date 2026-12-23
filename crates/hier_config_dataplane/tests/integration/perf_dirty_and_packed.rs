@@ -171,7 +171,7 @@ fn parallel_initial_ribs_match_serial_across_32_devices() {
         );
         sr1.tag = Some(u32::from(i));
         let sr2 = static_discard(DEFAULT_VRF, &format!("198.51.100.{}/30", i.wrapping_mul(4)));
-        cfg.routing.static_routes.extend([sr1, sr2]);
+        cfg.routing_mut().static_routes.extend([sr1, sr2]);
         snap = snap.with_device(name, from_model(cfg));
     }
 

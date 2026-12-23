@@ -17,6 +17,7 @@
 //!    edges are supplied or inferred globally across shared subnets otherwise.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::assert_is_empty))]
 
 pub mod acl_intern;
 pub mod advanced;

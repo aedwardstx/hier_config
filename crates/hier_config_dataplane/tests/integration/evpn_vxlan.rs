@@ -58,7 +58,7 @@ fn build_leaf(
             .insert(name.to_string(), routed_iface(name, ip, vrf));
     }
 
-    cfg.routing.static_routes.push(static_ip(
+    cfg.routing_mut().static_routes.push(static_ip(
         DEFAULT_VRF,
         remote_loopback_prefix,
         underlay_peer_ip,

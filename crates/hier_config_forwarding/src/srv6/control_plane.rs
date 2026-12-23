@@ -1358,7 +1358,7 @@ mod tests {
             bgp.networks.push(IpPrefix::V4(
                 Ipv4Prefix::new(Ipv4Addr::from(ip4), 32).expect("v4"),
             ));
-            cfg.routing.bgp_processes.push(bgp);
+            cfg.routing_mut().bgp_processes.push(bgp);
         }
 
         (name.to_string(), NeutralDeviceConfig::from_model(cfg))
@@ -1566,7 +1566,7 @@ mod tests {
             ..IsisFlexAlgo::default()
         };
         isis.flex_algos.insert(128, fad);
-        s_dev.neutral.routing.isis_processes.push(isis);
+        s_dev.neutral.routing_mut().isis_processes.push(isis);
         s_dev
             .neutral
             .interfaces
@@ -1591,7 +1591,7 @@ mod tests {
                 ..IsisFlexAlgo::default()
             };
             isis_p.flex_algos.insert(128, f);
-            dev.neutral.routing.isis_processes.push(isis_p);
+            dev.neutral.routing_mut().isis_processes.push(isis_p);
         };
         s_dev.neutral.srv6_mut().locators.insert(
             "FA128".into(),

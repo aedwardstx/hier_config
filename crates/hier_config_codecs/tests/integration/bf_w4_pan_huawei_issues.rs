@@ -320,9 +320,9 @@ nat server mail_static global 203.0.113.60 inside 10.1.0.60
         allow_web.src_zones.contains("trust"); allow_web.dst_zones.contains("untrust");
         allow_web.dst_object_groups.contains("WEB_SERVERS");
         allow_web.applications.contains("https"); allow_web.applications.contains("http");
-        allow_web.ip_protocols.contains(&IpProtocol::Tcp);
-        allow_web.dst_ports.contains(&PortRange::single(443));
-        allow_web.dst_ports.contains(&PortRange::single(80));
+        allow_web.ip_protocols().contains(&IpProtocol::Tcp);
+        allow_web.dst_ports().contains(&PortRange::single(443));
+        allow_web.dst_ports().contains(&PortRange::single(80));
         deny_all.src_zones.is_empty(); deny_all.dst_zones.is_empty();
         rules[0].overload; rules[1].overload;
     );
@@ -330,7 +330,7 @@ nat server mail_static global 203.0.113.60 inside 10.1.0.60
         m.security_zones().map_or(0, std::collections::BTreeMap::len) => 2;
         m.zone_policies().len() => 2;
         allow_web.name => "allow_web"; allow_web.action => AclAction::Permit;
-        allow_web.src_prefixes => vec![ip_pfx("10.1.0.0/24")];
+        allow_web.src_prefixes() => vec![ip_pfx("10.1.0.0/24")];
         deny_all.name => "deny_all"; deny_all.action => AclAction::Deny;
         pool.start_ip => Ipv4Addr::new(203, 0, 113, 10); pool.end_ip => Ipv4Addr::new(203, 0, 113, 20);
         rules.len() => 4;

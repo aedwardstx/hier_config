@@ -590,7 +590,8 @@ fn all_75_upstream_batfish_templates_map_to_implemented_questions() {
     assert_eq!(registry.len(), 75, "must map all 75 upstream templates");
     for (template, rust_type) in &registry {
         assert!(
-            rust_type.starts_with("hier_config_questions::"),
+            rust_type.starts_with("hier_config_questions::")
+                || rust_type.starts_with("hier_config_questions_core::"),
             "template {template} resolved to unexpected type {rust_type}"
         );
     }

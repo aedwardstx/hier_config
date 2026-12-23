@@ -140,7 +140,7 @@ pub fn lower_tree_with_opts(
     lower_tree_with_codec_opts(tree, codec, opts)
 }
 
-/// Lowers a borrowed `tree` into a [`NeutralConfig`] model without building a
+/// Lowers a borrowed `tree` into a `NeutralConfig` model without building a
 /// [`hier_config_ir::ResidualConfig`] tree, using the built-in codec for
 /// `tree.driver.platform`.
 ///

@@ -772,7 +772,7 @@ impl AwsLowerCtx<'_> {
 }
 
 /// Lowers an [`AwsSnapshot`] into vendor-neutral router/firewall/LB devices and
-/// EC2 [`HostEndpoint`]s inside `snapshot`.
+/// EC2 `HostEndpoint`s inside `snapshot`.
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnapshot) {
     let merged = raw_aws.merged();

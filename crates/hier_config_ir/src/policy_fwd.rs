@@ -325,6 +325,35 @@ impl NetworkObjectGroup {
         self
     }
 
+    /// Appends multiple IPv4 prefixes (fluent builder).
+    #[must_use]
+    pub fn with_prefixes(mut self, prefixes: impl IntoIterator<Item = Ipv4Prefix>) -> Self {
+        self.extend_prefixes(prefixes);
+        self
+    }
+
+    /// Appends multiple IPv6 prefixes (fluent builder); allocates overflow storage
+    /// only when at least one prefix is supplied.
+    #[must_use]
+    pub fn with_ipv6_prefixes(self, prefixes: impl IntoIterator<Item = Ipv6Prefix>) -> Self {
+        prefixes.into_iter().fold(self, Self::with_ipv6_prefix)
+    }
+
+    /// Appends multiple FQDN / wildcard-FQDN hostnames (fluent builder).
+    #[must_use]
+    pub fn with_fqdns<S: Into<SharedStr>>(self, fqdns: impl IntoIterator<Item = S>) -> Self {
+        fqdns.into_iter().fold(self, Self::with_fqdn)
+    }
+
+    /// Appends multiple nested object-group names (fluent builder).
+    #[must_use]
+    pub fn with_nested_groups<S: Into<SharedStr>>(
+        self,
+        nested: impl IntoIterator<Item = S>,
+    ) -> Self {
+        nested.into_iter().fold(self, Self::with_nested_group)
+    }
+
     /// Drops empty overflow storage and shrinks internal vector capacities.
     pub fn shrink_to_fit(&mut self) {
         if let Some(ex) = &mut self.extra {

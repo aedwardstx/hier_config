@@ -2,7 +2,7 @@
 //!
 //! Replaces per-device `serde_json::to_value(&dev.neutral)` reflection with:
 //! 1. **`TopLevelDomainJump` (`O(1)`):** dispatches directly to the target top-level
-//!    [`NeutralConfig`](hier_config_ir::NeutralConfig) domain field, honoring exact
+//!    [`NeutralConfig`] domain field, honoring exact
 //!    `skip_serializing_if` emptiness predicates while skipping the other 12 domains.
 //! 2. **`KeyedMapJump` (`O(log K)`):** jumps straight to literal `BTreeMap` /
 //!    `CatalogMap` keys without walking sibling entries.

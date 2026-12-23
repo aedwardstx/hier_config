@@ -108,8 +108,8 @@ fn bf_10535_10544_deterministic_med_and_always_compare_med() {
             9,
             "10.0.1.1/30:10.0.1.2@65001;10.0.2.1/30:10.0.2.2@65002;10.0.3.1/30:10.0.3.2@65001",
         );
-        dst.neutral.routing.bgp_processes[0].deterministic_med = deterministic_med;
-        dst.neutral.routing.bgp_processes[0].always_compare_med = always_compare_med;
+        dst.neutral.routing_mut().bgp_processes[0].deterministic_med = deterministic_med;
+        dst.neutral.routing_mut().bgp_processes[0].always_compare_med = always_compare_med;
 
         let mut devs = vec![("dst", dst)];
         for (name, cidr, dst_ip, asn, rid, med) in [
@@ -145,7 +145,7 @@ fn bf_10536_5586_multipath_tiebreak_and_seeded_determinism() {
         9,
         "10.0.1.1/30:10.0.1.2@65001;10.0.2.1/30:10.0.2.2@65002;10.0.3.1/30:10.0.3.2@65003",
     );
-    let b_dst = &mut dst.neutral.routing.bgp_processes[0];
+    let b_dst = &mut dst.neutral.routing_mut().bgp_processes[0];
     b_dst.maximum_paths = Some(2);
     b_dst.multipath_relax = true;
     b_dst.deterministic_med = true;
@@ -252,7 +252,7 @@ fn bf_10421_10420_confed_strip_on_local_as_exit_and_confed_id_loop_check() {
     });
 
     let mut rx = node("rx", 65102, 2, "10.0.1.2/30:10.0.1.1@65003");
-    rx.neutral.routing.bgp_processes[0].confederation_id = Some(65000);
+    rx.neutral.routing_mut().bgp_processes[0].confederation_id = Some(65000);
     bgp_nbr_mut(&mut rx, ip4(10, 0, 1, 1)).local_as = Some(65999);
 
     let dp_loop = dataplane_from_devices([("tx", tx), ("rx", rx)]);
@@ -276,7 +276,7 @@ fn bf_7611_junos_export_active_main_rib_routes() {
         &[(ip4(10, 0, 12, 2), 65002)],
     );
     add_pl(&mut r1.neutral, "ALLOW_198", "198.51.100.0/24", None);
-    r1.neutral.routing.bgp_processes[0].export_active_rib_routes = true;
+    r1.neutral.routing_mut().bgp_processes[0].export_active_rib_routes = true;
     set_export_policy(&mut r1, ip4(10, 0, 12, 2), "JUNOS_EXP", |s| {
         s.match_prefix_lists = vec!["ALLOW_198".into()];
         s.set_metric = Some(42);
@@ -464,7 +464,7 @@ fn bf_6333_redistribution_bgp_only_match_clauses_fail_on_static() {
         &[],
     );
     r1.neutral
-        .routing
+        .routing_mut()
         .static_routes
         .push(static_discard(DEFAULT_VRF, "198.51.100.0/24"));
     add_pl(&mut r1.neutral, "PL_STATIC", "198.51.100.0/24", None);
@@ -489,8 +489,9 @@ fn bf_6333_redistribution_bgp_only_match_clauses_fail_on_static() {
             }),
         ],
     );
-    r1.neutral.routing.bgp_processes[0].redistribute_static = true;
-    r1.neutral.routing.bgp_processes[0].redistribute_static_policy = Some("REDIST_MAP".to_string());
+    r1.neutral.routing_mut().bgp_processes[0].redistribute_static = true;
+    r1.neutral.routing_mut().bgp_processes[0].redistribute_static_policy =
+        Some("REDIST_MAP".to_string());
 
     let dp = dataplane_from_devices([("r1", r1)]);
     assert_eq!(
@@ -513,7 +514,7 @@ fn bf_6072_ios_auto_summary_classful_network_origination() {
             &["10.0.0.0/8"],
             &[],
         );
-        r1.neutral.routing.bgp_processes[0].auto_summary = auto_summary;
+        r1.neutral.routing_mut().bgp_processes[0].auto_summary = auto_summary;
         bgp_has(&dataplane_from_devices([("r1", r1)]), "r1", "10.0.0.0/8")
     };
 
@@ -545,7 +546,7 @@ fn bf_6301_ios_conditional_route_injection_copy_attributes() {
         let mut r2 = r2_default_peer();
         pl_match_policy(&mut r2, "EXIST_PL", "10.0.0.0/16", "EXIST_MAP");
         pl_match_policy(&mut r2, "INJ_PL", "10.0.1.0/24", "INJECT_MAP");
-        r2.neutral.routing.bgp_processes[0]
+        r2.neutral.routing_mut().bgp_processes[0]
             .conditional_injections
             .push(BgpConditionalInjection {
                 inject_map: "INJECT_MAP".to_string(),
@@ -593,7 +594,8 @@ fn bf_4297_junos_resolution_import_policy_constrains_nexthop() {
                 s.match_prefix_lists = vec!["RES_PL".into()];
             })],
         );
-        r2.neutral.routing.bgp_processes[0].resolution_import_policy = Some("RES_POL".to_string());
+        r2.neutral.routing_mut().bgp_processes[0].resolution_import_policy =
+            Some("RES_POL".to_string());
         bgp_has(
             &dataplane_from_devices([("r1", r1), ("r2", r2)]),
             "r2",
@@ -661,7 +663,7 @@ fn bf_1810_aggregate_discard_route_and_ad_from_explicit_ir_fields() {
             &["10.1.0.0/24"],
             &[],
         );
-        let b1 = &mut r1.neutral.routing.bgp_processes[0];
+        let b1 = &mut r1.neutral.routing_mut().bgp_processes[0];
         b1.aggregates.push(BgpAggregate {
             prefix: pfx("10.1.0.0/16"),
             summary_only: true,

@@ -1913,7 +1913,7 @@ mod tests {
     fn trace_multicast_traverses_mldp_mlfib_and_stateless_bier_transit_core_hops() {
         let make_core = |name: &str, lo: u8, bfr_id: u16| {
             let mut n = node(name, &[("Loopback0", p4(10, 0, 0, lo, 32))]);
-            n.routing.bgp_processes.push(BgpProcess::new(65001));
+            n.routing_mut().bgp_processes.push(BgpProcess::new(65001));
             let mp = n.multicast_mut().mpls_mut();
             mp.mldp_enabled = true;
             mp.bier_domains.insert(
@@ -2064,7 +2064,7 @@ mod tests {
                 ("Ethernet2", p4(10, 0, 12, 1, 30)),
             ],
         );
-        fhr.routing.static_routes.push(static_route(
+        fhr.routing_mut().static_routes.push(static_route(
             DEFAULT_VRF,
             p4(10, 255, 0, 1, 32),
             StaticRouteNextHop::Ip {
@@ -2092,7 +2092,7 @@ mod tests {
                 ("Ethernet2", p4(10, 0, 23, 2, 30)),
             ],
         );
-        lhr.routing.static_routes.extend([
+        lhr.routing_mut().static_routes.extend([
             static_route(
                 DEFAULT_VRF,
                 p4(192, 168, 1, 0, 24),
@@ -2159,7 +2159,7 @@ mod tests {
     fn mpls_p2mp_core_hop_halts_when_ttl_reaches_zero() {
         let make_core = |name: &str, lo: u8| {
             let mut n = node(name, &[("Loopback0", p4(10, 0, 0, lo, 32))]);
-            n.routing.bgp_processes.push(BgpProcess::new(65001));
+            n.routing_mut().bgp_processes.push(BgpProcess::new(65001));
             n.multicast_mut().mpls_mut().mldp_enabled = true;
             n
         };
@@ -2257,11 +2257,7 @@ mod tests {
             .ingress_ipv4_acl = Some("MCAST_OG".into());
         cfg.security_mut().network_object_groups.insert(
             "ALLOWED_GROUPS",
-            NetworkObjectGroup {
-                name: "ALLOWED_GROUPS".into(),
-                prefixes: vec![p4(239, 10, 0, 0, 16)],
-                ..NetworkObjectGroup::default()
-            },
+            NetworkObjectGroup::new("ALLOWED_GROUPS").with_prefixes(vec![p4(239, 10, 0, 0, 16)]),
         );
         let mut permit_og = AclLine::new(AclAction::Permit);
         permit_og.dst_object_group = Some("ALLOWED_GROUPS".into());
@@ -2321,7 +2317,7 @@ mod tests {
                 ("Ethernet0", p4(192, 168, 2, 1, 24)),
             ],
         );
-        lhr.routing.static_routes.push(static_route(
+        lhr.routing_mut().static_routes.push(static_route(
             DEFAULT_VRF,
             p4(192, 168, 1, 0, 24),
             StaticRouteNextHop::Ip {

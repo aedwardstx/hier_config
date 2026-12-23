@@ -1,6 +1,7 @@
 //! Consolidated integration test harness for `hier_config_server`.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::assert_is_empty)]
 
 mod common;
 mod credentials_api;

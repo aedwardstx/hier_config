@@ -1321,7 +1321,7 @@ mod tests {
         let mut model = NeutralConfig::new();
         let mut bgp = BgpProcess::new(65001);
         bgp.vrf = "tenant".to_string();
-        model.routing.bgp_processes.push(bgp);
+        model.routing_mut().bgp_processes.push(bgp);
 
         let mut arena = RouteArena::new();
         let vtep_short: IpAddr = "10.255.0.2".parse().expect("ip");

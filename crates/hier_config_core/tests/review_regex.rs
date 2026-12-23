@@ -1,3 +1,4 @@
+#![allow(clippy::assert_is_empty)]
 use hier_config_core::{
     Driver, FullTextSubRule, IdempotentCommandsRule, IndentAdjustRule, MatchRule,
     NegationDefaultWithRule, NegationRule, NegationStrategy, PerLineSubRule, Platform, Tree,

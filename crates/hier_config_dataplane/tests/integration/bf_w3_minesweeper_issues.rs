@@ -86,7 +86,7 @@ fn issue_10108_auto_as_inbound_preserves_peer_group_remote_as_context() {
         pg.export_policy = Some("PREPEND_AUTO".to_string());
         bgp.peer_groups.insert(name.to_string(), pg);
     }
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
 
     let first_as = |r: Option<&hier_config_minesweeper::SymbolicBgpRoute>| {
         r.and_then(|x| x.as_path.first().copied())
@@ -98,7 +98,7 @@ fn issue_10108_auto_as_inbound_preserves_peer_group_remote_as_context() {
 
     assert!(compare_peer_group_policies(&cfg, "PG_A", "PG_B", RoutePolicyDirection::Out).is_none());
 
-    cfg.routing.bgp_processes[0]
+    cfg.routing_mut().bgp_processes[0]
         .peer_groups
         .get_mut("PG_A")
         .expect("PG_A")

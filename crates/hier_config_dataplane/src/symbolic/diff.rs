@@ -1297,22 +1297,29 @@ pub(crate) fn check_provably_loop_free_v4(dataplane: &Dataplane, max_hops: usize
     let snapshot = dataplane.snapshot();
     for dev in snapshot.devices().values() {
         let cfg = &dev.neutral;
-        if cfg
-            .nat_rules()
-            .iter()
-            .any(|r| r.direction == NatDirection::Destination || r.reversible)
-            || !cfg.pbr_policies().is_none_or(BTreeMap::is_empty)
-            || !cfg.virtual_servers().is_none_or(BTreeMap::is_empty)
-            || dev
-                .vendor_ext
+        let has_linux_policy_rules = || {
+            dev.vendor_ext
                 .as_deref()
                 .is_some_and(|e| !e.data().linux_policy_rules.is_empty())
-            || cfg.interfaces.values().any(|i| {
+        };
+        let has_interface_steering = || {
+            cfg.interfaces.values().any(|i| {
                 i.pbr_policy().is_some()
                     || i.ipv6_pbr_policy().is_some()
                     || i.local_proxy_arp()
                     || !i.static_arp_entries().is_empty()
             })
+        };
+        let has_stateful_nat = || {
+            cfg.nat_rules()
+                .iter()
+                .any(|r| r.direction == NatDirection::Destination || r.reversible)
+        };
+        if has_stateful_nat()
+            || !cfg.pbr_policies().is_none_or(BTreeMap::is_empty)
+            || !cfg.virtual_servers().is_none_or(BTreeMap::is_empty)
+            || has_linux_policy_rules()
+            || has_interface_steering()
         {
             return false;
         }
