@@ -397,6 +397,21 @@ fn list_mcp_tools(principal: &Principal) -> Vec<Value> {
             }),
         ),
         tool_def(
+            "segmentation_audit",
+            "PCI DSS v4.0.1 / Purdue (IEC 62443) zone-conduit segmentation verification: symbolic dual-stack isolation proofs with counterexamples, optional N-1 failover proofs, conduit ledger and Purdue conduit-legality laws, PCI three-tier scope with Scope-Reduction Optimizer, expired-conduit prune pack, and an unsigned evidence bundle.",
+            &["snapshot_id", "policy"],
+            json!({
+                "snapshot_id": { "type": "string" },
+                "policy": { "type": "object", "description": "Zone/conduit policy document (zones[], conduits[], default_inter_zone)." },
+                "views": { "type": "array", "items": { "type": "string" }, "description": "Sections to compute: audit (default), scope, prune, evidence, viz (compliance-lens overlay), all." },
+                "as_of": { "type": "string", "description": "Evaluation date YYYY-MM-DD for review/expiry checks." },
+                "checks": { "type": "array", "items": { "type": "string" }, "description": "Restrict to these check ids." },
+                "failover": { "type": "boolean", "description": "Run N-1 failover isolation proofs." },
+                "max_failure_scenarios": { "type": "integer" },
+                "min_severity": { "type": "string", "description": "info, low, medium, high, or critical." }
+            }),
+        ),
+        tool_def(
             "scan_credentials",
             "Read-only pre-commit & deploy-guard scanner: detects unredacted raw credentials, PEM private keys, and leftover $HC_HMAC$/$HC_ENC$/<REDACTED> placeholders without ever decrypting or exposing secret values.",
             &["config_text"],
@@ -766,6 +781,17 @@ fn execute_mcp_tool(
                     .unwrap_or(true),
             };
             to_pretty_json(&crate::prune_api::run_safe_prune_for_snapshot(
+                svc,
+                principal,
+                sid()?,
+                &req,
+            )?)
+        }
+        "segmentation_audit" => {
+            let req: crate::segmentation_api::SegmentationApiRequest =
+                serde_json::from_value(args.clone())
+                    .map_err(|e| ServerError::BadRequest(format!("invalid arguments: {e}")))?;
+            to_pretty_json(&crate::segmentation_api::run_segmentation_for_snapshot(
                 svc,
                 principal,
                 sid()?,

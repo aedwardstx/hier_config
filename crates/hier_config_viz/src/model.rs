@@ -74,7 +74,7 @@ macro_rules! impl_viz_enum {
     };
 }
 
-/// One of the six semantic visualization lenses supported by `hier_config_viz`.
+/// One of the seven semantic visualization lenses supported by `hier_config_viz`.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -93,11 +93,15 @@ pub enum Lens {
     SecurityNat,
     /// Epistemic trust heatmap (`Proven` / `Conditional` / `Unverifiable`) from the Unknowns Ledger.
     EpistemicTrust,
+    /// Segmentation compliance: policy-enforcement points vs transit devices, overlaid with
+    /// PCI DSS scope tiers, Purdue levels, and leak paths via
+    /// [`apply_compliance_overlay`](crate::apply_compliance_overlay).
+    Compliance,
 }
 
 impl_viz_enum! {
     Lens, err: UnknownLens,
-    all: [L1Interfaces, L2Stp, L3Routing, VrfEvpnMulticast, SecurityNat, EpistemicTrust],
+    all: [L1Interfaces, L2Stp, L3Routing, VrfEvpnMulticast, SecurityNat, EpistemicTrust, Compliance],
     variants: [
         L1Interfaces => ("l1_interfaces", "L1 / Interfaces", "l1" | "l1_interfaces" | "interfaces"),
         L2Stp => ("l2_stp", "L2 / STP", "l2" | "l2_stp" | "stp"),
@@ -105,6 +109,7 @@ impl_viz_enum! {
         VrfEvpnMulticast => ("vrf_evpn_multicast", "VRF / EVPN / Multicast", "vrf" | "evpn" | "multicast" | "vrf_evpn_multicast"),
         SecurityNat => ("security_nat", "Security / NAT", "security" | "nat" | "security_nat" | "firewall"),
         EpistemicTrust => ("epistemic_trust", "Epistemic Trust", "epistemic" | "trust" | "unknowns" | "epistemic_trust"),
+        Compliance => ("compliance", "Compliance / Segmentation", "compliance" | "segmentation" | "pci" | "purdue"),
     ]
 }
 

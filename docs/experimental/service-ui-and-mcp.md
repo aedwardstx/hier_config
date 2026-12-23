@@ -194,7 +194,7 @@ assistants and IDE agents:
 ## Semantic Visualization Lenses (`hier_config_viz`)
 
 `GET /api/v1/snapshots/{id}/graph?lens=<lens>&fold=true&format=json|mermaid|dot|svg`
-supports six semantic lenses:
+supports seven semantic lenses:
 
 - `l1_interfaces` — Physical L1 wiring and interface inventory
 - `l2_stp` — L2 switching, MLAG peer-links, and per-VLAN STP root/blocked ports
@@ -202,6 +202,7 @@ supports six semantic lenses:
 - `vrf_evpn_multicast` — VRF overlays, VXLAN, GRE/IPsec tunnels, and SD-WAN
 - `security_nat` — Security zones, ACL/NAT counts, and load-balancer VIPs
 - `epistemic_trust` — Unknowns Ledger `Proven` / `Conditional` / `Unverifiable` heatmap
+- `compliance` — Policy-enforcement points vs transit devices. Overlay PCI scope tiers, Purdue levels, and segmentation leak paths with `POST /api/v1/snapshots/{id}/segmentation` (`views: ["viz"]`) and `hier_config_viz::apply_compliance_overlay`
 
 ---
 

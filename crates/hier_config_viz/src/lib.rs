@@ -1,10 +1,11 @@
-//! Pure-Rust, zero-web-dependency `VisualGraph` scene IR, 6 semantic lenses,
+//! Pure-Rust, zero-web-dependency `VisualGraph` scene IR, 7 semantic lenses,
 //! symmetry folding (`×N` + snowflake pop-out), Cone-of-Influence extraction,
 //! and Mermaid/DOT/SVG exporters.
 
 #![forbid(unsafe_code)]
 
 pub mod builder;
+pub mod compliance_overlay;
 pub mod export;
 pub mod flow_overlay;
 pub mod force_layout;
@@ -14,6 +15,9 @@ pub use builder::{
     build_base_device_nodes, build_lazy_overview_graph, build_visual_graph,
     build_visual_graph_from_cached, build_visual_graph_from_snapshot,
     build_visual_graph_from_topology, extract_cohort_key, regex_matches_device,
+};
+pub use compliance_overlay::{
+    ComplianceLeakPath, ComplianceNodeView, ComplianceOverlay, apply_compliance_overlay,
 };
 pub use flow_overlay::{
     FlowBadgeKind, FlowBranchInput, FlowDirection, FlowDropView, FlowHopInput, FlowInlineBadge,
@@ -410,5 +414,88 @@ mod tests {
         assert!(svg.contains("data-lens=\"epistemic_trust\""));
         assert!(svg.contains("data-origin=\"explicit_l1\""));
         assert!(svg.contains("100%"));
+    }
+
+    #[test]
+    fn compliance_lens_splits_enforcement_points_and_applies_overlay() {
+        let net = sample_multi_site_network();
+        let opts = GraphOptions {
+            lens: Lens::Compliance,
+            ..GraphOptions::default()
+        };
+        let mut graph = build_visual_graph(&net, &opts).expect("compliance graph");
+        let group = |g: &VisualGraph, id: &str| {
+            g.groups
+                .iter()
+                .find(|grp| grp.id == id)
+                .map_or_else(Vec::new, |grp| grp.member_ids.clone())
+        };
+        assert_eq!(group(&graph, "segmentation:enforcing"), vec!["sitec-rtr1"]);
+        assert_eq!(group(&graph, "segmentation:transit").len(), 3);
+
+        let overlay = ComplianceOverlay {
+            nodes: vec![
+                ComplianceNodeView {
+                    node: "sitea-rtr1".to_string(),
+                    pci_tier: Some("cde".to_string()),
+                    purdue_levels: vec!["L3".to_string()],
+                    zones: vec!["cde".to_string()],
+                    findings: 2,
+                    max_severity: Some("critical".to_string()),
+                },
+                ComplianceNodeView {
+                    node: "core-rtr1".to_string(),
+                    pci_tier: Some("connected_to".to_string()),
+                    ..ComplianceNodeView::default()
+                },
+            ],
+            leak_paths: vec![ComplianceLeakPath {
+                check: "zone_isolation".to_string(),
+                severity: "critical".to_string(),
+                path: vec![
+                    "siteb-rtr1".to_string(),
+                    "core-rtr1".to_string(),
+                    "sitea-rtr1".to_string(),
+                ],
+                detail: String::new(),
+            }],
+        };
+        apply_compliance_overlay(&mut graph, &overlay);
+        assert!(graph.groups.iter().all(|g| g.kind != "segmentation"));
+        assert_eq!(group(&graph, "pci:cde"), vec!["sitea-rtr1"]);
+        assert_eq!(group(&graph, "pci:connected_to"), vec!["core-rtr1"]);
+        let sitea = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == "sitea-rtr1")
+            .expect("sitea");
+        assert_eq!(
+            sitea.metadata.get("pci_scope").map(String::as_str),
+            Some("cde")
+        );
+        assert_eq!(
+            sitea
+                .metadata
+                .get("segmentation_max_severity")
+                .map(String::as_str),
+            Some("critical")
+        );
+        let leaky: Vec<&VisualEdge> = graph
+            .edges
+            .iter()
+            .filter(|e| e.metadata.contains_key("segmentation_leak"))
+            .collect();
+        assert_eq!(leaky.len(), 2, "both hops of the witness path are flagged");
+        assert!(leaky.iter().all(|e| e.status == EdgeStatus::Degraded));
+        apply_compliance_overlay(&mut graph, &overlay);
+        assert!(
+            graph
+                .edges
+                .iter()
+                .filter_map(|e| e.metadata.get("segmentation_leak"))
+                .all(|v| v == "zone_isolation"),
+            "re-applying the overlay is idempotent"
+        );
+        assert!(graph.to_svg().contains("data-lens=\"compliance\""));
     }
 }

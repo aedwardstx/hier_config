@@ -11,6 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Roadmap 2.11 — PCI DSS v4.0.1 & Purdue / `IEC 62443` Segmentation Engine (`hier_config_compliance::segmentation`, `hier_config_runtime`, `hier_config_server`, `hier_config_cli`, `hier_config_viz`, `hier_config_ui`):**
+  - JSON `ZoneConduitPolicy` with zones, conduits, and selectors: `prefix`, `device`, `interface`, `vrf`, `vlan`, `description`, `fw_zone`, `host`.
+  - A 27-check catalog backed by exhaustive dual-stack symbolic isolation proofs with concrete counterexamples, plus optional `N-1` failover proofs (`Req 11.4.5/11.4.6`).
+  - Detection of stateless `established` / TCP-flag masquerades and stateless conduits.
+  - A conduit justification, review, and TTL ledger with a vendor-rendered segmentation prune pack (`Req 1.2.7`).
+  - Purdue `L0–L5` / `L3.5 IDMZ` / `L2.5 IIoT` / `cell_id` / `SIS` conduit-legality laws.
+  - Three-tier PCI scope (`cde` / `connected_to` / `out_of_scope`) with the Scope-Reduction Optimizer, plus in-scope management-plane hardening.
+  - HMAC-SHA256-signed evidence bundles.
+  - Surfaces:
+    - questions `segmentation_audit`, `segmentation_proofs`, `pci_scope`, `scope_reduction`, `segmentation_prune_pack` and the `segmentation_compliant` assertion
+    - `POST /api/v1/snapshots/{id}/segmentation`
+    - MCP `segmentation_audit`
+    - `hcfg segmentation`
+    - the 7th `compliance` topology lens with `ComplianceOverlay` / `apply_compliance_overlay`
+  - The [PCI & Purdue Traceability Register](docs/experimental/verification/pci-purdue-traceability.md) records per-requirement status, confidence, blanket not-applicable ranges, and a gap register for PCI DSS v4.0.1, ISA/IEC 62443-3-3:2013, ISA/IEC 62443-3-2:2020, and the Purdue profile. It is enforced by `segmentation_traceability.rs`.
+  - Synthetic scenario: `testdata/scenarios/native/pci_purdue_segmentation_mcdc.json`.
 - **Wave 1 Completion (1.3 Semantic Compliance Workflows & 1.4 Safe Prune), Studio UI & Fleet Scale Polish, and Ring 1 Codec Promotions (`hier_config_ir`, `hier_config_codecs`, `hier_config_questions`, `hier_config_server`, `hier_config_ui`, `hier_config_cli`, `docs/experimental/roadmap/`):**
   - **Wave 1.3 — Semantic Compliance Workflows (`compliance.rs`, `POST /api/v1/compliance/analyze`, MCP `analyze_compliance`, `hcfg compliance`):** Implemented `SemanticCompliancePlan::analyze` Compliance Diamond (`running -> future`, `future -> intended`, `running -> post_rollback`), `ComplianceRiskTier` (`Tier 0–4`), `TagConfinementContract`, multi-vendor `SemanticRemediationReporter`, stepwise `S_0..S_k` intermediate trajectory with transient undefined-reference & deletion-window detection, and automated topological safe reordering.
   - **Wave 1.4 — Automated Dead-Config Decommissioner (`Safe Prune`, `safe_prune.rs`, `POST /api/v1/snapshots/{id}/safe-prune`, MCP `safe_prune`, `hcfg prune`):** Implemented 16-kind `StructureGraph` unused-structure discovery, shadowed ACL rule detection (`FilterLineReachabilityQuestion`), and dormant orphan VLAN/SVI detection with ephemeral candidate synthesis, exact behavioral equivalence proof (`differential_reachability == ∅`, `differential_routes == ∅`, `bgp_rib` parity + bisection fallback), and minimal `WorkflowRemediation` + rollback emission.

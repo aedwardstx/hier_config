@@ -141,6 +141,7 @@ nav:
           - Trust, Fidelity & Oracles: experimental/verification/fidelity-and-oracles.md
           - Identity, Policy & Compliance: experimental/verification/identity-policy-and-security.md
           - PCI DSS v4.0 & Purdue OT Segmentation: experimental/verification/pci-and-purdue-segmentation.md
+          - PCI DSS & Purdue Traceability Register: experimental/verification/pci-purdue-traceability.md
           - Least-Privilege Policy Synthesis: experimental/verification/excess-reachability-and-policy-synthesis.md
           - Resilience & Recovery Timing: experimental/verification/resilience-and-recovery-timing.md
           - Safe Changes & Agent Gating: experimental/verification/safe-changes-and-agent-gating.md

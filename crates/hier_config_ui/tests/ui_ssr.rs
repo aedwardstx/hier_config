@@ -790,7 +790,7 @@ async fn ssr_renders_clickable_policies_and_drilldown_modal_with_breadcrumbs() {
 async fn ssr_topology_lens_pills_projection_form_and_clear_focus_route_cleanly() {
     let app = make_ui_app(false, true);
 
-    // Every single one of the 6 semantic lenses returns 200 OK and preserves snapshot
+    // Every single one of the 7 semantic lenses returns 200 OK and preserves snapshot
     for lens in [
         "l1_interfaces",
         "l2_stp",
@@ -798,6 +798,7 @@ async fn ssr_topology_lens_pills_projection_form_and_clear_focus_route_cleanly()
         "vrf_evpn_multicast",
         "security_nat",
         "epistemic_trust",
+        "compliance",
     ] {
         let html = get_ok(
             &app,

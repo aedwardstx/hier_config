@@ -1,4 +1,5 @@
-//! Semantic lens builders (L1, L2/STP, L3 routing, VRF/EVPN, security/NAT, epistemic).
+//! Semantic lens builders (L1, L2/STP, L3 routing, VRF/EVPN, security/NAT, epistemic,
+//! compliance).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
@@ -26,6 +27,7 @@ pub(super) fn build_lens_edges_and_groups(
         Lens::VrfEvpnMulticast => build_vrf_evpn_lens(snapshot, topology, nodes),
         Lens::SecurityNat => build_security_nat_lens(snapshot, topology, nodes),
         Lens::EpistemicTrust => build_epistemic_lens(snapshot, topology, nodes),
+        Lens::Compliance => build_compliance_lens(snapshot, topology, nodes),
     }
 }
 
@@ -1754,6 +1756,68 @@ fn build_epistemic_lens(
         id: id.to_string(),
         label: label.to_string(),
         kind: "epistemic".to_string(),
+        member_ids,
+    })
+    .collect();
+    (edges, groups)
+}
+
+/// Policy-free base of the compliance lens: L1 wiring with devices split into
+/// policy-enforcement points (security zones or ACLs) and non-filtering transit devices.
+/// [`crate::apply_compliance_overlay`] later regroups nodes by PCI scope tier.
+fn build_compliance_lens(
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+    nodes: &mut Vec<VisualNode>,
+) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
+    let (edges, _) = build_l1_lens(snapshot, topology, nodes);
+    let mut enforcing = Vec::new();
+    let mut transit = Vec::new();
+    for node in nodes.iter_mut() {
+        let Some(dev) = snapshot.device(&node.id) else {
+            continue;
+        };
+        let (zones, acls) = dev.neutral.security.as_deref().map_or_else(
+            || (Vec::new(), 0),
+            |s| {
+                (
+                    s.security_zones.keys().cloned().collect::<Vec<_>>(),
+                    s.ipv4_acls.len() + s.ipv6_acls.len(),
+                )
+            },
+        );
+        let is_enforcing = !zones.is_empty() || acls > 0;
+        extend_kv(
+            &mut node.metadata,
+            [
+                ("firewall_zones", zones.join(",")),
+                ("acls", acls.to_string()),
+                (
+                    "enforcement_point",
+                    if is_enforcing { "true" } else { "false" }.to_string(),
+                ),
+            ],
+        );
+        if is_enforcing {
+            enforcing.push(node.id.clone());
+        } else {
+            transit.push(node.id.clone());
+        }
+    }
+    let groups = [
+        (
+            "segmentation:enforcing",
+            "Policy enforcement points",
+            enforcing,
+        ),
+        ("segmentation:transit", "Non-filtering transit", transit),
+    ]
+    .into_iter()
+    .filter(|(_, _, members)| !members.is_empty())
+    .map(|(id, label, member_ids)| VisualGroup {
+        id: id.to_string(),
+        label: label.to_string(),
+        kind: "segmentation".to_string(),
         member_ids,
     })
     .collect();

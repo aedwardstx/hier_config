@@ -121,6 +121,11 @@ pub fn dispatch_question(
         )));
     }
 
+    if super::segmentation::is_segmentation_question(&q) {
+        let snapshot = dataset.snapshot()?;
+        return super::segmentation::dispatch_segmentation_question(&q, &snapshot, params);
+    }
+
     let mut scope_candidates = raw_nodes;
     if scope_candidates.is_empty() {
         for key in ["node", "start_node", "start"] {
@@ -1483,6 +1488,7 @@ fn evaluate_single_assertion_kind(
             }
             assert_device_services_reachable(&q.execute(dataplane))
         }
+        "segmentation_compliant" => super::segmentation::segmentation_compliant(snapshot, p),
         "crypto_posture_clean" => {
             let profiles: Vec<CryptoComplianceProfile> = param_str_list(p, "profiles")
                 .iter()

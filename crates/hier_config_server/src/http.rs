@@ -111,7 +111,7 @@ pub struct LoadDirectoryRequest {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct GraphQuery {
-    /// Semantic lens name (`l1_interfaces`, `l2_stp`, `l3_routing`, `vrf_evpn_multicast`, `security_nat`, `epistemic_trust`).
+    /// Semantic lens name (`l1_interfaces`, `l2_stp`, `l3_routing`, `vrf_evpn_multicast`, `security_nat`, `epistemic_trust`, `compliance`).
     pub lens: Option<String>,
     /// Swimlane grouping strategy (`architectural_layer`, `site_pod`, `bgp_asn`, `mlag_vpc`, `l2_domain`, `vrf`, `connected_component`; legacy `bgp_as_vrf`).
     pub group_by: Option<String>,
@@ -243,6 +243,7 @@ pub struct AuditQuery {
         post_credentials_encrypt,
         post_credentials_decrypt,
         crate::compliance_api::post_compliance_analyze,
+        crate::segmentation_api::post_segmentation,
     ),
     components(schemas(
         ErrorBody,
@@ -261,6 +262,8 @@ pub struct AuditQuery {
         QuestionRequest,
         QuestionResponse,
         crate::compliance_api::ComplianceAnalyzeRequest,
+        crate::segmentation_api::SegmentationApiRequest,
+        crate::segmentation_api::SegmentationApiResponse,
         crate::compliance_api::ComplianceAnalyzeResponse,
         crate::compliance_api::TagConfinementContractDto,
         ResolveEndpointRequest,
@@ -426,6 +429,10 @@ pub fn build_router_with_ui(state: Arc<AppState>, ui_router: Router) -> Router {
         .route(
             "/api/v1/snapshots/{id}/safe-prune",
             post(crate::prune_api::post_safe_prune),
+        )
+        .route(
+            "/api/v1/snapshots/{id}/segmentation",
+            post(crate::segmentation_api::post_segmentation),
         )
         .route("/api/v1/diagnostics/client", post(record_client_diagnostic))
         .route("/api/v1/diagnostics/bundle", get(get_diagnostics_bundle))

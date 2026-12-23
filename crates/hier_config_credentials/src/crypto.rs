@@ -384,6 +384,41 @@ fn compute_aead_tag(
     tag
 }
 
+/// Lowercase hex encoding of `bytes`.
+fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(DIGITS[usize::from(b >> 4)]));
+        out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+/// Lowercase hex SHA-256 digest of `data` (evidence-bundle content addressing).
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex_lower(&Sha256::digest(data))
+}
+
+/// Detached lowercase-hex HMAC-SHA256 tag over `data` keyed by `key`, with
+/// domain separation by `context` (for example `b"segmentation-evidence:v1"`).
+pub fn hmac_sha256_hex(key: &KeyMaterial, context: &[u8], data: &[u8]) -> String {
+    let mut msg = Vec::with_capacity(context.len() + 1 + data.len());
+    msg.extend_from_slice(context);
+    msg.push(0);
+    msg.extend_from_slice(data);
+    hex_lower(&hmac_sha256(&key.0, &msg))
+}
+
+/// Verifies a detached [`hmac_sha256_hex`] tag in constant time.
+pub fn verify_hmac_sha256_hex(key: &KeyMaterial, context: &[u8], data: &[u8], tag: &str) -> bool {
+    let expected = hmac_sha256_hex(key, context, data);
+    constant_time_eq(
+        expected.as_bytes(),
+        tag.trim().to_ascii_lowercase().as_bytes(),
+    )
+}
+
 /// Standard RFC 2104 HMAC-SHA256.
 pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     const BLOCK_SIZE: usize = 64;

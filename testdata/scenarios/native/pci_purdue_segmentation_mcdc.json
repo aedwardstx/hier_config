@@ -1,0 +1,487 @@
+{
+  "schema_version": 1,
+  "name": "pci_purdue_segmentation_mcdc",
+  "description": "Roadmap 2.11 PCI DSS v4.0.1 segmentation: a dual-stack store router filters CORP->CDE IPv4 to one conduit while IPv6 is left unfiltered (dual-stack shadow bypass), and the conduit's approval has expired so its permit is reclassified as conduit_expired and emitted in the segmentation prune pack. Active vs expired conduit approval flips the IPv4 proof and the prune pack.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "devices": [
+    {
+      "name": "store-rtr",
+      "platform": "CISCO_IOS",
+      "config": "hostname store-rtr\nipv6 unicast-routing\ninterface GigabitEthernet0/0\n ip address 10.70.50.1 255.255.255.0\n ipv6 address 2001:db8:70:50::1/64\n ip access-group CDE_IN in\n no shutdown\ninterface GigabitEthernet0/1\n ip address 10.70.10.1 255.255.255.0\n ipv6 address 2001:db8:70:10::1/64\n ip access-group CORP_IN in\n no shutdown\nip access-list extended CORP_IN\n permit tcp 10.70.10.0 0.0.0.255 host 10.70.50.10 eq 443\n deny ip any 10.70.50.0 0.0.0.255 log\n permit ip any any\nip access-list extended CDE_IN\n permit tcp host 10.70.50.10 eq 443 10.70.10.0 0.0.0.255 established\n deny ip any any log\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "segmentation_proofs",
+      "params": {
+        "policy": {
+          "schema_version": 1,
+          "frameworks": [
+            "pci_dss_4.0.1"
+          ],
+          "zones": [
+            {
+              "id": "CDE",
+              "kind": "pci_cde",
+              "selectors": [
+                "prefix=10.70.50.0/24",
+                "prefix=2001:db8:70:50::/64"
+              ]
+            },
+            {
+              "id": "CORP",
+              "kind": "internal",
+              "selectors": [
+                "prefix=10.70.10.0/24",
+                "prefix=2001:db8:70:10::/64"
+              ]
+            }
+          ],
+          "conduits": [
+            {
+              "id": "corp-to-pos-api",
+              "from_zone": "CORP",
+              "to_zone": "CDE",
+              "allowed_services": [
+                "tcp/443"
+              ],
+              "dst_prefixes": [
+                "10.70.50.10/32"
+              ],
+              "justification": "POS settlement API",
+              "owner": "payments-team",
+              "last_reviewed": "2026-03-01",
+              "approved_until": "2027-01-31"
+            }
+          ]
+        },
+        "as_of": "2026-06-01"
+      },
+      "description": "Active conduit: IPv4 proven isolated outside the conduit while unfiltered IPv6 leaks.",
+      "expect": {
+        "rows": [
+          {
+            "src_zone": "CORP",
+            "dst_zone": "CDE",
+            "family": "ipv4",
+            "status": "isolated"
+          },
+          {
+            "src_zone": "CORP",
+            "dst_zone": "CDE",
+            "family": "ipv6",
+            "status": "leak"
+          }
+        ]
+      }
+    },
+    {
+      "question": "segmentation_proofs",
+      "params": {
+        "policy": {
+          "schema_version": 1,
+          "frameworks": [
+            "pci_dss_4.0.1"
+          ],
+          "zones": [
+            {
+              "id": "CDE",
+              "kind": "pci_cde",
+              "selectors": [
+                "prefix=10.70.50.0/24",
+                "prefix=2001:db8:70:50::/64"
+              ]
+            },
+            {
+              "id": "CORP",
+              "kind": "internal",
+              "selectors": [
+                "prefix=10.70.10.0/24",
+                "prefix=2001:db8:70:10::/64"
+              ]
+            }
+          ],
+          "conduits": [
+            {
+              "id": "corp-to-pos-api",
+              "from_zone": "CORP",
+              "to_zone": "CDE",
+              "allowed_services": [
+                "tcp/443"
+              ],
+              "dst_prefixes": [
+                "10.70.50.10/32"
+              ],
+              "justification": "POS settlement API",
+              "owner": "payments-team",
+              "last_reviewed": "2026-03-01",
+              "approved_until": "2026-01-31"
+            }
+          ]
+        },
+        "as_of": "2026-06-01"
+      },
+      "description": "Expired conduit: its still-permitted IPv4 traffic becomes an unauthorized leak.",
+      "expect": {
+        "rows": [
+          {
+            "src_zone": "CORP",
+            "dst_zone": "CDE",
+            "family": "ipv4",
+            "status": "leak",
+            "witness_count": 1
+          }
+        ]
+      }
+    },
+    {
+      "question": "segmentation_prune_pack",
+      "params": {
+        "policy": {
+          "schema_version": 1,
+          "frameworks": [
+            "pci_dss_4.0.1"
+          ],
+          "zones": [
+            {
+              "id": "CDE",
+              "kind": "pci_cde",
+              "selectors": [
+                "prefix=10.70.50.0/24",
+                "prefix=2001:db8:70:50::/64"
+              ]
+            },
+            {
+              "id": "CORP",
+              "kind": "internal",
+              "selectors": [
+                "prefix=10.70.10.0/24",
+                "prefix=2001:db8:70:10::/64"
+              ]
+            }
+          ],
+          "conduits": [
+            {
+              "id": "corp-to-pos-api",
+              "from_zone": "CORP",
+              "to_zone": "CDE",
+              "allowed_services": [
+                "tcp/443"
+              ],
+              "dst_prefixes": [
+                "10.70.50.10/32"
+              ],
+              "justification": "POS settlement API",
+              "owner": "payments-team",
+              "last_reviewed": "2026-03-01",
+              "approved_until": "2027-01-31"
+            }
+          ]
+        },
+        "as_of": "2026-06-01"
+      },
+      "description": "No inactive conduits, nothing to prune.",
+      "expect": {
+        "empty": true
+      }
+    },
+    {
+      "question": "segmentation_audit",
+      "params": {
+        "policy": {
+          "schema_version": 1,
+          "frameworks": [
+            "pci_dss_4.0.1"
+          ],
+          "zones": [
+            {
+              "id": "CDE",
+              "kind": "pci_cde",
+              "selectors": [
+                "prefix=10.70.50.0/24",
+                "prefix=2001:db8:70:50::/64"
+              ]
+            },
+            {
+              "id": "CORP",
+              "kind": "internal",
+              "selectors": [
+                "prefix=10.70.10.0/24",
+                "prefix=2001:db8:70:10::/64"
+              ]
+            }
+          ],
+          "conduits": [
+            {
+              "id": "corp-to-pos-api",
+              "from_zone": "CORP",
+              "to_zone": "CDE",
+              "allowed_services": [
+                "tcp/443"
+              ],
+              "dst_prefixes": [
+                "10.70.50.10/32"
+              ],
+              "justification": "POS settlement API",
+              "owner": "payments-team",
+              "last_reviewed": "2026-03-01",
+              "approved_until": "2026-01-31"
+            }
+          ]
+        },
+        "as_of": "2026-06-01"
+      },
+      "expect": {
+        "rows": [
+          {
+            "check": "pci_inbound_contagion",
+            "family": "ipv6"
+          },
+          {
+            "check": "conduit_expired",
+            "conduit": "corp-to-pos-api"
+          },
+          {
+            "check": "stateless_established"
+          }
+        ]
+      }
+    },
+    {
+      "question": "segmentation_audit",
+      "params": {
+        "policy": {
+          "schema_version": 1,
+          "frameworks": [
+            "pci_dss_4.0.1"
+          ],
+          "zones": [
+            {
+              "id": "CDE",
+              "kind": "pci_cde",
+              "selectors": [
+                "prefix=10.70.50.0/24",
+                "prefix=2001:db8:70:50::/64"
+              ]
+            },
+            {
+              "id": "CORP",
+              "kind": "internal",
+              "selectors": [
+                "prefix=10.70.10.0/24",
+                "prefix=2001:db8:70:10::/64"
+              ]
+            }
+          ],
+          "conduits": [
+            {
+              "id": "corp-to-pos-api",
+              "from_zone": "CORP",
+              "to_zone": "CDE",
+              "allowed_services": [
+                "tcp/443"
+              ],
+              "dst_prefixes": [
+                "10.70.50.10/32"
+              ],
+              "justification": "POS settlement API",
+              "owner": "payments-team",
+              "last_reviewed": "2026-03-01",
+              "approved_until": "2026-01-31"
+            }
+          ]
+        },
+        "as_of": "2026-06-01",
+        "checks": [
+          "boundary_deny_logging"
+        ]
+      },
+      "expect": {
+        "empty": true
+      }
+    },
+    {
+      "question": "segmentation_prune_pack",
+      "params": {
+        "policy": {
+          "schema_version": 1,
+          "frameworks": [
+            "pci_dss_4.0.1"
+          ],
+          "zones": [
+            {
+              "id": "CDE",
+              "kind": "pci_cde",
+              "selectors": [
+                "prefix=10.70.50.0/24",
+                "prefix=2001:db8:70:50::/64"
+              ]
+            },
+            {
+              "id": "CORP",
+              "kind": "internal",
+              "selectors": [
+                "prefix=10.70.10.0/24",
+                "prefix=2001:db8:70:10::/64"
+              ]
+            }
+          ],
+          "conduits": [
+            {
+              "id": "corp-to-pos-api",
+              "from_zone": "CORP",
+              "to_zone": "CDE",
+              "allowed_services": [
+                "tcp/443"
+              ],
+              "dst_prefixes": [
+                "10.70.50.10/32"
+              ],
+              "justification": "POS settlement API",
+              "owner": "payments-team",
+              "last_reviewed": "2026-03-01",
+              "approved_until": "2026-01-31"
+            }
+          ]
+        },
+        "as_of": "2026-06-01"
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          {
+            "device": "store-rtr",
+            "platform": "cisco_ios",
+            "removed": [
+              "ipv4 CORP_IN[0] ← corp-to-pos-api"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "question": "pci_scope",
+      "params": {
+        "policy": {
+          "schema_version": 1,
+          "frameworks": [
+            "pci_dss_4.0.1"
+          ],
+          "zones": [
+            {
+              "id": "CDE",
+              "kind": "pci_cde",
+              "selectors": [
+                "prefix=10.70.50.0/24",
+                "prefix=2001:db8:70:50::/64"
+              ]
+            },
+            {
+              "id": "CORP",
+              "kind": "internal",
+              "selectors": [
+                "prefix=10.70.10.0/24",
+                "prefix=2001:db8:70:10::/64"
+              ]
+            }
+          ],
+          "conduits": [
+            {
+              "id": "corp-to-pos-api",
+              "from_zone": "CORP",
+              "to_zone": "CDE",
+              "allowed_services": [
+                "tcp/443"
+              ],
+              "dst_prefixes": [
+                "10.70.50.10/32"
+              ],
+              "justification": "POS settlement API",
+              "owner": "payments-team",
+              "last_reviewed": "2026-03-01",
+              "approved_until": "2026-01-31"
+            }
+          ]
+        },
+        "as_of": "2026-06-01"
+      },
+      "expect": {
+        "rows": [
+          {
+            "asset": "CDE",
+            "kind": "zone",
+            "tier": "cde"
+          },
+          {
+            "asset": "CORP",
+            "kind": "zone",
+            "tier": "connected_to"
+          },
+          {
+            "asset": "store-rtr",
+            "kind": "device",
+            "tier": "connected_to"
+          }
+        ]
+      }
+    },
+    {
+      "question": "scope_reduction",
+      "params": {
+        "policy": {
+          "schema_version": 1,
+          "frameworks": [
+            "pci_dss_4.0.1"
+          ],
+          "zones": [
+            {
+              "id": "CDE",
+              "kind": "pci_cde",
+              "selectors": [
+                "prefix=10.70.50.0/24",
+                "prefix=2001:db8:70:50::/64"
+              ]
+            },
+            {
+              "id": "CORP",
+              "kind": "internal",
+              "selectors": [
+                "prefix=10.70.10.0/24",
+                "prefix=2001:db8:70:10::/64"
+              ]
+            }
+          ],
+          "conduits": [
+            {
+              "id": "corp-to-pos-api",
+              "from_zone": "CORP",
+              "to_zone": "CDE",
+              "allowed_services": [
+                "tcp/443"
+              ],
+              "dst_prefixes": [
+                "10.70.50.10/32"
+              ],
+              "justification": "POS settlement API",
+              "owner": "payments-team",
+              "last_reviewed": "2026-03-01",
+              "approved_until": "2026-01-31"
+            }
+          ]
+        },
+        "as_of": "2026-06-01"
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "zone": "CORP"
+          }
+        ]
+      }
+    }
+  ]
+}

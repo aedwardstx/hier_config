@@ -1,6 +1,6 @@
 # PCI DSS v4.0.1 & Purdue / `IEC 62443` Segmentation Assurance
 
-> **Status:** Experimental Verification & Roadmap Specification  
+> **Status:** Stage 1 (`2.11`) shipped as an experimental feature; Stage 2 (`4.5`) remains roadmap. Requirement-level coverage, confidence, and open gaps: [PCI & Purdue Traceability Register](pci-purdue-traceability.md).  
 > **Target Crates:** `hier_config_ir`, `hier_config_codecs`, `hier_config_topology`, `hier_config_dataplane`, `hier_config_questions`, `hier_config_viz`, `hier_config_server`, `hier_config_ui`, `hier_config_cli` (`crates/hier_config_core` untouched).
 
 Payment-card compliance (**PCI DSS v4.0.1**) and industrial operational-technology segmentation (**Purdue Enterprise Reference Architecture `ISA-95` / `IEC 62443`**) are often treated as unrelated domains. In real infrastructure—retail chains running point-of-sale (`POS`) lanes alongside store refrigeration/HVAC `BACnet`/`Modbus` controllers, automated cold-chain warehouses, hospital campuses, and energy utilities—**both frameworks coexist on the same physical switching, VRF, SD-WAN, and firewall estate**, and both fail through the exact same structural blind spots: transitive lateral-movement pivots, unintended Layer-2/VRF bridges, dual-stack IPv6 shadow paths, dual-homed hosts, and stale temporary firewall exceptions.
@@ -198,3 +198,34 @@ To maximize immediate enterprise value without waiting on specialized industrial
 |---|---:|---:|---|
 | **Stage 1: Core PCI DSS v4.0.1 & Purdue `L0–L5` / `IDMZ` / Cell Engine** | **Wave 2 (`2.11`)** | **93%** | `ZoneAndConduitPolicy`, 3-tier `PciScopeGraphQuestion` + Scope-Reduction Optimizer, continuous dual-stack + $N-1$ `Req 11.4.5/11.4.6` proofs, stateless-`TCP established` masquerade detection (`VAR_TCP_FLAGS` vs. `VAR_TRACKED`), outbound CDE & DMZ-termination checks, rule-justification/TTL ledger + 6-month `Req 1.2.7` prune pack, Purdue `L0–L5` + mandatory `L3.5 IDMZ` termination + horizontal `cell_id` + `SIS` + `L2.5 IIoT` + `DualHomedBypassQuestion`, `Compliance` `VisualGraph` lens, and signed QSA/NERC-CIP evidence bundles. *(100% buildable on today's 336-bit ROBDD, `Layer2Topology`, `ManagementConfig`, and `OperationalFactBundle`!)* |
 | **Stage 2: Deep Industrial Fieldbus, OT-DPI Function Codes & Industrial L2 Rings** | **Wave 4 (`4.5`)** | **82%** | L2 `ethertype` (`PROFINET 0x8892`, `GOOSE 0x88B8`, `SV 0x88BA`) symbolic filtering, OT-DPI read/write/program function-code modeling (`Modbus`, `CIP`, `S7comm`, `DNP3`, `IEC-104`, `MMS`), `IEC 62443 SL-T 1..4` vs. `SL-A` conduit grading, industrial ring protocols (`MRP`, `REP`, `DLR`, `PRP`/`HSR` LanA/LanB disjointness), and Hirschmann `HiOS` / Siemens `SCALANCE` / Cisco Catalyst IE codecs. |
+
+---
+
+## 5. Implementation Status (Stage 1 / `2.11`)
+
+Stage 1 ships in `crates/hier_config_compliance/src/segmentation/`. It deviates from
+this specification in the following ways:
+
+- **Policy format:** JSON (`schema_version: 1`), not YAML, so no new runtime
+  dependency is needed. Selectors are `prefix=`, `device=`, `interface=`, `vrf=`,
+  `vlan=`, `description=`, `fw_zone=`, and `host=` (globs are supported).
+- **Engine surfaces:** questions `segmentation_audit`, `segmentation_proofs`,
+  `pci_scope`, `scope_reduction`, and `segmentation_prune_pack`; assertion
+  `segmentation_compliant` (`fail_on`, default `high`); REST
+  `POST /api/v1/snapshots/{id}/segmentation` (`views`: `audit`, `scope`, `prune`,
+  `evidence`, `viz`, `all`); MCP `segmentation_audit`; CLI
+  `hcfg segmentation <snapshot> --policy zones.json --view audit|proofs|scope|reduction|prune|evidence`.
+  Segmentation questions always evaluate the whole snapshot, because a partial-fleet
+  isolation proof would be unsound.
+- **Evidence:** `hier_config.segmentation_evidence/v1` bundles bind policy, per-device
+  config digests, report, and scope by SHA-256. `hcfg segmentation --view evidence --sign`
+  adds an HMAC-SHA256 signature (key from `HC_SEGMENTATION_KEY`), and `--verify` checks
+  it. REST/MCP bundles are unsigned.
+- **Visualization:** the 7th `compliance` lens groups policy-enforcement points vs
+  transit devices without a policy. `views: ["viz"]` returns a `ComplianceOverlay`;
+  `hier_config_viz::apply_compliance_overlay` regroups nodes by PCI tier and marks leak
+  witness hops. Per-level Purdue swimlanes and the Studio UI policy upload are not yet
+  built.
+- **Not yet built:** `SL-T` vs `SL-A` grading, IDS/IPS placement, utilization-aware
+  optimizer scoring, and OT-DPI function codes (Stage 2). See the
+  [gap register](pci-purdue-traceability.md#4-gap-register).

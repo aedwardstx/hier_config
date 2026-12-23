@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
 use hier_config_codecs::{detect_platform_from_text, lower_tree};
@@ -55,6 +55,45 @@ pub struct PruneArgs {
     pub stats: bool,
 }
 
+/// Loads a snapshot from a single vendor config file, snapshot directory, flat config
+/// directory, or scenario JSON file.
+///
+/// # Errors
+/// Returns [`CliError`] on I/O or parse failures.
+pub(crate) fn load_target_snapshot(
+    target: &Path,
+    eager: bool,
+    stats: bool,
+) -> CliResult<std::sync::Arc<NetworkSnapshot>> {
+    let snapshot = if target.is_file()
+        && target
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_none_or(|ext| !ext.eq_ignore_ascii_case("json"))
+    {
+        let raw = fs::read_to_string(target)?;
+        let platform = detect_platform_from_text(&raw);
+        let tree = Tree::from_str(platform, &raw)?;
+        let dev = lower_tree(&tree)?;
+        let dev_name = dev
+            .neutral
+            .hostname()
+            .map(ToString::to_string)
+            .or_else(|| {
+                target
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| "device".to_string());
+        std::sync::Arc::new(NetworkSnapshot::new().with_device(dev_name, dev))
+    } else {
+        let dataset = load_dataset(target, eager, stats)?;
+        dataset.snapshot()?
+    };
+    Ok(snapshot)
+}
+
 /// Executes `hcfg prune` and returns the structured [`SafePruneReport`].
 ///
 /// # Errors
@@ -77,33 +116,7 @@ pub fn execute_prune(args: &PruneArgs) -> CliResult<SafePruneReport> {
         fallback_per_candidate: true,
     };
 
-    let snapshot = if args.target.is_file()
-        && args
-            .target
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_none_or(|ext| !ext.eq_ignore_ascii_case("json"))
-    {
-        let raw = fs::read_to_string(&args.target)?;
-        let platform = detect_platform_from_text(&raw);
-        let tree = Tree::from_str(platform, &raw)?;
-        let dev = lower_tree(&tree)?;
-        let dev_name = dev
-            .neutral
-            .hostname()
-            .map(ToString::to_string)
-            .or_else(|| {
-                args.target
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(ToString::to_string)
-            })
-            .unwrap_or_else(|| "device".to_string());
-        std::sync::Arc::new(NetworkSnapshot::new().with_device(dev_name, dev))
-    } else {
-        let dataset = load_dataset(&args.target, args.eager, args.stats)?;
-        dataset.snapshot()?
-    };
+    let snapshot = load_target_snapshot(&args.target, args.eager, args.stats)?;
 
     run_safe_prune(&snapshot, &options).map_err(|err| CliError::operational(err.to_string()))
 }

@@ -897,7 +897,7 @@ fn build_ephemeral_snapshot(
     candidate
 }
 
-fn resolve_device_platform(
+pub(crate) fn resolve_device_platform(
     snapshot: &NetworkSnapshot,
     node: &str,
     device: &DeviceConfig,
@@ -932,7 +932,7 @@ fn compute_cone_of_influence(snapshot: &NetworkSnapshot, node: &str) -> Vec<Stri
     coi.into_iter().collect()
 }
 
-fn render_and_diff_trees(
+pub(crate) fn render_and_diff_trees(
     running_device: &DeviceConfig,
     pruned_device: &DeviceConfig,
     platform: Platform,

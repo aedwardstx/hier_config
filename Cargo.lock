@@ -644,9 +644,11 @@ version = "4.0.0"
 dependencies = [
  "hier_config_codecs",
  "hier_config_core",
+ "hier_config_credentials",
  "hier_config_dataplane",
  "hier_config_ir",
  "hier_config_questions_core",
+ "hier_config_symbolic",
  "hier_config_topology",
  "serde",
  "serde_json",

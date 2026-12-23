@@ -1331,7 +1331,63 @@ pub(crate) fn run_extra_declarative_check(
         "test_filters_checked" => {
             run_test_filters_checked_check(scenario_name, snapshot, p, &check.expect);
         }
+        q @ ("segmentation_audit"
+        | "segmentation_proofs"
+        | "pci_scope"
+        | "scope_reduction"
+        | "segmentation_prune_pack") => {
+            let table = run_segmentation_table(scenario_name, snapshot, q, p);
+            assert_table_expectation(scenario_name, q, &table, &check.expect);
+        }
         _ => return false,
     }
     true
+}
+
+fn run_segmentation_table(
+    scenario_name: &str,
+    snapshot: &NetworkSnapshot,
+    question: &str,
+    params: &serde_json::Value,
+) -> AnswerTable {
+    use hier_config_compliance::segmentation as seg;
+    fn ok<T, E: std::fmt::Display>(scenario: &str, question: &str, r: Result<T, E>) -> T {
+        r.unwrap_or_else(|e| panic!("scenario '{scenario}' [{question}]: {e}"))
+    }
+    let req = ok(
+        scenario_name,
+        question,
+        seg::SegmentationRequest::from_params(params),
+    );
+    match question {
+        "segmentation_audit" | "segmentation_proofs" => {
+            let report = ok(
+                scenario_name,
+                question,
+                seg::run_segmentation_audit(snapshot, &req.policy, &req.options),
+            );
+            if question == "segmentation_audit" {
+                seg::findings_to_answer_table(&report)
+            } else {
+                seg::proofs_to_answer_table(&report)
+            }
+        }
+        "segmentation_prune_pack" => seg::prune_pack_to_answer_table(&ok(
+            scenario_name,
+            question,
+            seg::build_prune_pack(snapshot, &req.policy, req.options.as_of.as_deref()),
+        )),
+        _ => {
+            let scope = ok(
+                scenario_name,
+                question,
+                seg::run_pci_scope(snapshot, &req.policy, &req.options),
+            );
+            if question == "pci_scope" {
+                seg::scope_to_answer_table(&scope)
+            } else {
+                seg::candidates_to_answer_table(&scope)
+            }
+        }
+    }
 }

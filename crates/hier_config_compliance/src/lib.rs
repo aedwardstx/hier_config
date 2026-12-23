@@ -4,6 +4,7 @@
 
 pub mod compliance;
 pub mod safe_prune;
+pub mod segmentation;
 
 pub use compliance::{
     ComplianceAnalyzeOptions, ComplianceError, ComplianceRiskTier, DomainDriftSummary,

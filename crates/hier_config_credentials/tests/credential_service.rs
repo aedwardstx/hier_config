@@ -586,3 +586,30 @@ fn deploy_guard_and_fail_closed_behavior() {
     assert!(reg.is_empty());
     assert_eq!(reg.version(), 2);
 }
+
+#[test]
+fn detached_hmac_and_sha256_helpers_sign_and_detect_tampering() {
+    assert_eq!(
+        hier_config_credentials::sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let key = KeyMaterial::from_bytes([7u8; 32]);
+    let other = KeyMaterial::from_bytes([8u8; 32]);
+    let tag = hier_config_credentials::hmac_sha256_hex(&key, b"ctx:v1", b"payload");
+    assert_eq!(tag.len(), 64);
+    assert!(hier_config_credentials::verify_hmac_sha256_hex(
+        &key, b"ctx:v1", b"payload", &tag
+    ));
+    assert!(!hier_config_credentials::verify_hmac_sha256_hex(
+        &key,
+        b"ctx:v1",
+        b"payload!",
+        &tag
+    ));
+    assert!(!hier_config_credentials::verify_hmac_sha256_hex(
+        &key, b"ctx:v2", b"payload", &tag
+    ));
+    assert!(!hier_config_credentials::verify_hmac_sha256_hex(
+        &other, b"ctx:v1", b"payload", &tag
+    ));
+}

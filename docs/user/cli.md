@@ -232,6 +232,68 @@ Key flags:
 - `--format <table|json>` (alias `--output`) — Output format (default `table`)
 - `--eager` / `--stats` — Force full-fleet eager hydration or print hydration metrics to `stderr`
 
+#### `segmentation`
+
+Verify **PCI DSS v4.0.1** and **Purdue / `IEC 62443`** zone-and-conduit segmentation
+against a JSON zone/conduit policy. The command proves isolation exhaustively over
+IPv4 and IPv6 for every ordered zone pair, with concrete counterexamples, and can add
+`N-1` failover proofs. It also checks the conduit ledger, Purdue conduit-legality laws,
+and three-tier PCI scope, and can emit a prune pack for expired conduits or a signed
+evidence bundle. The [traceability register](../experimental/verification/pci-purdue-traceability.md)
+maps each check to requirements.
+
+```bash
+# Audit (exit code 2 when any finding is at or above --fail-on, default high)
+hcfg segmentation ./snapshots/store --policy zones.json --as-of 2026-06-01
+
+# Per zone-pair / family isolation proofs, including N-1 failover scenarios
+hcfg segmentation ./snapshots/store --policy zones.json --view proofs --failover
+
+# Three-tier PCI scope and ranked Scope-Reduction Optimizer candidates
+hcfg segmentation ./snapshots/store --policy zones.json --view scope
+hcfg segmentation ./snapshots/store --policy zones.json --view reduction
+
+# Remediation + rollback that remove permits only reachable via expired/disabled conduits
+hcfg segmentation ./snapshots/store --policy zones.json --view prune
+
+# HMAC-SHA256-signed evidence bundle, then offline verification
+HC_SEGMENTATION_KEY=<hex-or-passphrase> hcfg segmentation ./snapshots/store \
+  --policy zones.json --view evidence --sign --key-id qsa-2026 --format json > evidence.json
+HC_SEGMENTATION_KEY=<hex-or-passphrase> hcfg segmentation ./snapshots/store --verify evidence.json
+```
+
+Minimal policy:
+
+```json
+{
+  "schema_version": 1,
+  "zones": [
+    {"id": "CDE", "kind": "pci_cde", "selectors": ["prefix=10.10.50.0/24", "prefix=2001:db8:50::/64"]},
+    {"id": "CORP", "kind": "internal", "selectors": ["prefix=10.10.10.0/24"]}
+  ],
+  "conduits": [
+    {"id": "corp-to-pos-api", "from_zone": "CORP", "to_zone": "CDE",
+     "allowed_services": ["tcp/443"], "dst_prefixes": ["10.10.50.10/32"],
+     "justification": "POS settlement API", "owner": "payments-team",
+     "last_reviewed": "2026-03-01", "approved_until": "2026-12-31"}
+  ]
+}
+```
+
+Key flags:
+
+- `<TARGET>` — Snapshot directory, flat config directory, single config file, or scenario JSON file
+- `--policy <FILE>` — Zone/conduit policy JSON (required except with `--verify`)
+- `--view <audit|proofs|scope|reduction|prune|evidence>` — Output section (default `audit`)
+- `--as-of <YYYY-MM-DD>` — Evaluation date for conduit review/expiry checks
+- `--checks <IDS>` — Restrict to comma-separated check IDs (e.g. `zone_isolation,conduit_expired`)
+- `--failover` / `--max-failure-scenarios <N>` — Add `N-1` device/link failure isolation proofs
+- `--min-severity <SEV>` / `--fail-on <SEV>` — Finding filter and exit-code threshold (`info` … `critical`)
+- `--sign`, `--signing-key-env <VAR>` (default `HC_SEGMENTATION_KEY`), `--key-id <ID>` — Sign the evidence bundle
+- `--verify <BUNDLE>` — Verify an evidence bundle's digest (and signature when a key is available)
+- `--format <auto|table|json|ndjson|csv|markdown>` — Output format
+- `--eager` / `--stats` — Hydration controls
+
 ---
 
 ### 5. Dataplane & Policy Verification (`trace`, `reach`, `diff`, `multicast`, `acl`, `policy`)

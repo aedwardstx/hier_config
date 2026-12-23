@@ -12,6 +12,7 @@ pub mod http;
 pub mod mcp;
 pub mod prune_api;
 pub mod registry;
+pub mod segmentation_api;
 pub mod service;
 pub mod streaming;
 
@@ -41,6 +42,10 @@ pub use registry::{
     AppState, DEFAULT_STAGE_TTL, MAX_ASSERTIONS_CACHE_ENTRIES, MAX_DEVICE_MODEL_CACHE_ENTRIES,
     MAX_FLEET_HEALTH_CACHE_ENTRIES, MAX_GRAPH_CACHE_ENTRIES, MAX_RELATIONSHIPS_CACHE_ENTRIES,
     MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES, ModelEvent, SnapshotRegistry, StageSession,
+};
+pub use segmentation_api::{
+    SegmentationApiRequest, SegmentationApiResponse, compliance_overlay, post_segmentation,
+    run_segmentation_for_snapshot,
 };
 pub use service::{
     ApplicationService, AuditSuiteResponse, CreateStageRequest, DeviceModelResponse,

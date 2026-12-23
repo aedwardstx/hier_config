@@ -24,7 +24,10 @@ pub mod registry;
 pub mod service;
 pub mod tokens;
 
-pub use crypto::{CryptoError, KeyMaterial, Keyring, LocalKeyedProvider, SecretCryptoProvider};
+pub use crypto::{
+    CryptoError, KeyMaterial, Keyring, LocalKeyedProvider, SecretCryptoProvider, hmac_sha256_hex,
+    sha256_hex, verify_hmac_sha256_hex,
+};
 pub use extractor::{SecretCategory, SecretSpan, extract_secret_spans};
 pub use normalizer::{
     SecretEncoding, decode_cisco_type7, decode_junos_type9, encode_cisco_type7, encode_junos_type9,

@@ -25,6 +25,7 @@ use crate::cmd_scenario::{ScenarioArgs, run_scenario};
 use crate::cmd_server::{McpArgs, ServeArgs, run_mcp, run_serve};
 use crate::commands::compliance::{ComplianceArgs, run_compliance};
 use crate::commands::prune::{PruneArgs, run_prune};
+use crate::commands::segmentation::{SegmentationArgs, run_segmentation};
 use crate::error::CliResult;
 
 /// Pure-Rust standalone CLI for `hier_config` v4.
@@ -73,6 +74,8 @@ pub enum Command {
     Residuals(ResidualsArgs),
     /// Automated Dead-Config & Technical-Debt Decommissioner (`Safe Prune`).
     Prune(PruneArgs),
+    /// PCI DSS v4.0.1 / Purdue zone-conduit segmentation proofs, scope, and evidence.
+    Segmentation(SegmentationArgs),
     /// Concrete or bidirectional dataplane traceroute.
     Trace(TraceArgs),
     /// Symbolic all-packets reachability analysis.
@@ -141,6 +144,7 @@ pub fn dispatch(cli: &Cli) -> CliResult<()> {
         Command::Model { command } => run_model(command),
         Command::Residuals(args) => run_residuals(args),
         Command::Prune(args) => run_prune(args),
+        Command::Segmentation(args) => run_segmentation(args),
         Command::Trace(args) => run_trace(args),
         Command::Reach(args) => run_reach(args),
         Command::Diff(args) => run_diff(args),

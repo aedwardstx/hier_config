@@ -7,7 +7,11 @@
 //! - Phase 5: Automated Safe Reordering (`suggest_safe_reordering`) eliminating hazards
 
 #![forbid(unsafe_code)]
-#![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::assert_is_empty
+)]
 
 use std::collections::BTreeSet;
 

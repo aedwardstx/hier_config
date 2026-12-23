@@ -50,6 +50,7 @@ mod inferred_tables;
 mod lazy;
 mod params;
 mod reachability;
+mod segmentation;
 #[cfg(test)]
 mod tests;
 

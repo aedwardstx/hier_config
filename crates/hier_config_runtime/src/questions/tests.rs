@@ -126,6 +126,56 @@ end
 }
 
 #[test]
+fn dispatch_segmentation_questions_and_assertion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_dir = dir.path().join("configs");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir configs");
+    std::fs::write(
+        cfg_dir.join("store-rtr.cfg"),
+        "hostname store-rtr\ninterface GigabitEthernet0/0\n ip address 10.10.50.1 255.255.255.0\n no shutdown\ninterface GigabitEthernet0/1\n ip address 10.10.10.1 255.255.255.0\n no shutdown\n",
+    )
+    .expect("write cfg");
+    let ds = load_snapshot_dir("segmentation-test", dir.path()).expect("load snapshot");
+    let params = serde_json::json!({
+        "as_of": "2026-06-01",
+        "policy": {
+            "zones": [
+                {"id": "CDE", "kind": "pci_cde", "selectors": ["prefix=10.10.50.0/24"]},
+                {"id": "CORP", "selectors": ["prefix=10.10.10.0/24"]}
+            ]
+        }
+    });
+    let col = |t: &AnswerTable, c: &str| -> BTreeSet<String> {
+        t.rows()
+            .iter()
+            .filter_map(|r| match r.get(c) {
+                Some(AnswerValue::String(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let audit = dispatch_question(&ds, "segmentation_audit", &[], &params).expect("audit");
+    assert!(col(&audit, "check").contains("pci_inbound_contagion"));
+    let proofs = dispatch_question(&ds, "segmentation_proofs", &[], &params).expect("proofs");
+    assert!(col(&proofs, "status").contains("leak"));
+    let scope = dispatch_question(&ds, "pci_scope", &[], &params).expect("scope");
+    assert!(col(&scope, "tier").contains("connected_to"));
+    let cands = dispatch_question(&ds, "scope_reduction", &[], &params).expect("candidates");
+    assert_eq!(col(&cands, "zone"), BTreeSet::from(["CORP".to_string()]));
+    let pack = dispatch_question(&ds, "segmentation_prune_pack", &[], &params).expect("pack");
+    assert!(pack.is_empty());
+
+    let mut assertion = params;
+    assertion["kind"] = Value::from("segmentation_compliant");
+    let res = dispatch_question(&ds, "assertions", &[], &assertion).expect("assertion");
+    assert_eq!(res.rows()[0].get("passed"), Some(&AnswerValue::Bool(false)));
+
+    let err = dispatch_question(&ds, "segmentation_audit", &[], &Value::Null)
+        .expect_err("missing policy");
+    assert!(err.to_string().contains("policy"), "{err}");
+}
+
+#[test]
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn dispatch_crypto_posture_and_assertion_clean() {
     assert!(

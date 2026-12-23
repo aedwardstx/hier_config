@@ -2,7 +2,11 @@
 //! Decommissioner (`Safe Prune`).
 
 #![forbid(unsafe_code)]
-#![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::assert_is_empty
+)]
 
 use hier_config_codecs::lower_tree;
 use hier_config_compliance::{
@@ -188,7 +192,9 @@ ip route 10.100.0.0 255.255.255.0 10.10.0.1
 
     // 3. Forcing a route change (removing a static route on r1) produces route_deltas and is REJECTED.
     let mut r1_no_route = r1;
-    r1_no_route.neutral.routing.static_routes.clear();
+    std::sync::Arc::make_mut(&mut r1_no_route.neutral.routing)
+        .static_routes
+        .clear();
     let mut route_changed_snap = baseline.clone();
     route_changed_snap.insert_devices([("r1".to_string(), r1_no_route)]);
     let route_verdict = verify_safe_prune(&baseline, &route_changed_snap, None).expect("verify");
