@@ -45,6 +45,7 @@ macro_rules! nodes_dispatch {
 }
 
 mod catalog;
+mod differential;
 mod dispatch;
 mod inferred_tables;
 mod lazy;
@@ -55,6 +56,7 @@ mod segmentation;
 mod tests;
 
 pub use catalog::SUPPORTED_QUESTIONS;
+pub use differential::{dispatch_question_differential, parse_exclusions};
 pub use dispatch::dispatch_question;
 pub(crate) use dispatch::dispatch_resiliency_with_cached_failover;
 pub use params::expand_node_patterns;

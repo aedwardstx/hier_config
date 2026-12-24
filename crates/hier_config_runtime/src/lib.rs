@@ -54,7 +54,9 @@ pub use neutral_query::{
     is_secret_key, parse_neutral_path,
 };
 pub use principal::{Capability, Principal};
-pub use questions::{SUPPORTED_QUESTIONS, expand_node_patterns};
+pub use questions::{
+    SUPPORTED_QUESTIONS, dispatch_question_differential, expand_node_patterns, parse_exclusions,
+};
 pub use reachability::{
     CohortMatrixCellDto, DualStackSummaryDto, FlowChangeDto, HeaderCubeSummaryDto, NoStages,
     ReachabilityAnalyzeRequest, ReachabilityAnalyzeResponse, ReachabilityPathConstraintsDto,

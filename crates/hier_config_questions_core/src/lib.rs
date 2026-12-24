@@ -25,7 +25,10 @@ pub mod skeleton;
 pub mod specifiers;
 pub mod unknowns;
 
-pub use answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+pub use answer::{
+    AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue, ColumnRole, KeyPresence,
+    TableDiffOptions, diff_tables,
+};
 pub use assertions::{
     Assertion, AssertionResult, assert_all_flows_accepted, assert_all_flows_succeeded,
     assert_bidirectional_success, assert_disposition_equals, assert_disposition_in,

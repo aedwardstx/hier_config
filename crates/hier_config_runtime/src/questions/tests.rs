@@ -592,3 +592,63 @@ mod inferred_tables_tests {
         );
     }
 }
+
+fn write_mtu_snapshot(dir: &std::path::Path, mtu: u32) {
+    let cfg_dir = dir.join("configs");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir configs");
+    let cfg = format!(
+        "hostname r1\n!\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n mtu {mtu}\n!\n"
+    );
+    std::fs::write(cfg_dir.join("r1.cfg"), cfg).expect("write cfg");
+}
+
+#[test]
+fn differential_dispatch_reports_changed_rows_and_applies_exclusions() {
+    use hier_config_questions_core::TableDiffOptions;
+
+    let ref_dir = tempfile::tempdir().expect("tempdir");
+    let cand_dir = tempfile::tempdir().expect("tempdir");
+    write_mtu_snapshot(ref_dir.path(), 1500);
+    write_mtu_snapshot(cand_dir.path(), 9000);
+    let reference = load_snapshot_dir("ref", ref_dir.path()).expect("load ref");
+    let candidate = load_snapshot_dir("cand", cand_dir.path()).expect("load cand");
+    let opts = TableDiffOptions::default();
+
+    let diff = super::dispatch_question_differential(
+        &reference,
+        &candidate,
+        "interface_properties",
+        &[],
+        &Value::Null,
+        &opts,
+    )
+    .expect("diff");
+    assert!(!diff.is_empty(), "mtu change must surface");
+    assert!(diff.columns().iter().any(|c| c.name == "key_presence"));
+
+    let same = super::dispatch_question_differential(
+        &reference,
+        &reference,
+        "interface_properties",
+        &[],
+        &Value::Null,
+        &opts,
+    )
+    .expect("self diff");
+    assert!(same.is_empty(), "identical snapshots must produce no rows");
+
+    let params = serde_json::json!({"exclusions": [{"key_presence": "both"}]});
+    let excluded = super::dispatch_question_differential(
+        &reference,
+        &candidate,
+        "interface_properties",
+        &[],
+        &params,
+        &opts,
+    )
+    .expect("excluded");
+    assert!(excluded.is_empty());
+
+    let bad = serde_json::json!({"exclusions": "nope"});
+    assert!(super::parse_exclusions(&bad).is_err());
+}

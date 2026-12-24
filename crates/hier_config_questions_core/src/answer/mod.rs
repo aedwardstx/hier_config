@@ -28,6 +28,28 @@ pub enum AnswerColumnType {
     Object,
 }
 
+/// Role of a column when two [`AnswerTable`]s are compared by [`diff_tables`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnRole {
+    /// Identifies a row; rows from both snapshots are joined on all key columns.
+    Key,
+    /// Compared between snapshots; a joined row is reported only when a value differs.
+    #[default]
+    Value,
+    /// Carried into the diff for context but never compared.
+    Info,
+}
+
+impl ColumnRole {
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn is_value(&self) -> bool {
+        *self == Self::Value
+    }
+}
+
 /// Column definition in an [`AnswerTable`] schema.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AnswerColumn {
@@ -38,6 +60,9 @@ pub struct AnswerColumn {
     /// Optional human-readable description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Role of this column when comparing two snapshots.
+    #[serde(default, skip_serializing_if = "ColumnRole::is_value")]
+    pub role: ColumnRole,
 }
 
 impl AnswerColumn {
@@ -47,7 +72,15 @@ impl AnswerColumn {
             name: name.into(),
             column_type,
             description: None,
+            role: ColumnRole::Value,
         }
+    }
+
+    /// Sets the [`ColumnRole`] used when comparing snapshots.
+    #[must_use]
+    pub const fn with_role(mut self, role: ColumnRole) -> Self {
+        self.role = role;
+        self
     }
 
     /// Attaches a human-readable description to this column.
@@ -278,6 +311,7 @@ impl StaticRowPlan {
 }
 
 mod columnar;
+mod diff;
 mod row;
 mod table;
 #[cfg(test)]
@@ -285,5 +319,9 @@ mod tests;
 
 pub use columnar::ColumnarTable;
 pub(crate) use columnar::{ColumnIndices, ColumnarColumn};
+pub use diff::{
+    KEY_PRESENCE_COLUMN, KeyPresence, RowMatcher, TableDiffOptions, diff_tables, exclude_rows,
+    resolve_key_columns,
+};
 pub use row::{AnswerRow, AnswerRowValues};
 pub use table::{AnswerTable, AnswerTableIter, LazyTableSegmentProvider};
