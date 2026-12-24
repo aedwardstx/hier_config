@@ -16,12 +16,12 @@ use hier_config_questions::{
 };
 use hier_config_questions_core::{
     AnswerRow, AnswerTable, AnswerValue, BgpRibQuestion, BidirectionalTracerouteQuestion,
-    DifferentialRoutesQuestion, EdgeType, EdgesQuestion, FilterLineReachabilityQuestion,
-    HeaderConstraint, IpOwnersQuestion, IpVersion, LpmRoutesQuestion, QuestionError,
-    ReachabilityQuestion, RoutePolicyDirection, RoutesQuestion, SearchFiltersQuestion,
-    TestFiltersQuestion, TestRoutePoliciesQuestion, TracerouteQuestion,
-    UndefinedReferencesQuestion, UniqueIpAssignmentsQuestion, UnusedStructuresQuestion,
-    disposition_name,
+    DifferentialReachabilityQuestion, DifferentialRoutesQuestion, EdgeType, EdgesQuestion,
+    FilterLineReachabilityQuestion, HeaderConstraint, IpOwnersQuestion, IpVersion,
+    LpmRoutesQuestion, QuestionError, ReachabilityQuestion, RoutePolicyDirection, RoutesQuestion,
+    SearchFiltersQuestion, TableDiffOptions, TestFiltersQuestion, TestRoutePoliciesQuestion,
+    TracerouteQuestion, UndefinedReferencesQuestion, UniqueIpAssignmentsQuestion,
+    UnusedStructuresQuestion, diff_tables, disposition_name,
 };
 use hier_config_route_arena::RouteProtocol;
 use hier_config_symbolic::{
@@ -466,6 +466,7 @@ impl BatfishRefTestRunner {
                 loaded,
                 dataplane,
                 None,
+                None,
             ));
         }
 
@@ -649,6 +650,7 @@ impl BatfishRefTestRunner {
                         ref_payload.as_ref(),
                         loaded,
                         dataplane,
+                        reference.as_ref().map(|(_, r)| &r.0),
                         reference.as_ref().map(|(_, r)| &r.1),
                     ));
                 }
@@ -712,6 +714,7 @@ impl BatfishRefTestRunner {
                 ref_payload.as_ref(),
                 &loaded,
                 &dataplane,
+                None,
                 None,
             ));
         }
@@ -837,35 +840,56 @@ fn execute_case(
     ref_payload: Option<&Value>,
     loaded: &LoadedSnapshot,
     dataplane: &Dataplane,
+    reference_loaded: Option<&LoadedSnapshot>,
     reference_dp: Option<&Dataplane>,
 ) -> CaseResult {
     let snapshot = &loaded.snapshot;
-    if differential {
+    if differential || question_kind == "differential_reachability" {
+        let Some(ref_dp) = reference_dp else {
+            return skipped_case(
+                case_id,
+                testrig,
+                question_kind,
+                "differential questions require two snapshots",
+            );
+        };
         if question_kind == "routes" {
-            let Some(ref_dp) = reference_dp else {
+            let outcome = run_differential_routes_case(params, expected_rows, dataplane, ref_dp);
+            return case_result_from_outcome(case_id, testrig, question_kind, outcome);
+        }
+        if question_kind == "differential_reachability" {
+            let Some(ref_loaded) = reference_loaded else {
                 return skipped_case(
                     case_id,
                     testrig,
                     question_kind,
-                    "differential routes requires an active reference snapshot",
+                    "differential_reachability requires reference snapshot",
                 );
             };
-            let outcome = run_differential_routes_case(params, expected_rows, dataplane, ref_dp);
+            let outcome = run_differential_reachability_case(
+                params,
+                expected_rows,
+                snapshot,
+                &ref_loaded.snapshot,
+            );
+            return case_result_from_outcome(case_id, testrig, question_kind, outcome);
+        }
+        if let Some(outcome) = run_generic_differential_case(
+            question_kind,
+            params,
+            expected_rows,
+            loaded,
+            dataplane,
+            reference_loaded,
+            ref_dp,
+        ) {
             return case_result_from_outcome(case_id, testrig, question_kind, outcome);
         }
         return skipped_case(
             case_id,
             testrig,
             question_kind,
-            "differential questions require two snapshots",
-        );
-    }
-    if question_kind == "differential_reachability" {
-        return skipped_case(
-            case_id,
-            testrig,
-            question_kind,
-            "differential questions require two snapshots",
+            "differential question kind not supported in generic diff oracle",
         );
     }
 
@@ -1958,6 +1982,154 @@ fn run_differential_routes_case(
     )
 }
 
+fn run_differential_reachability_case(
+    params: &Map<String, Value>,
+    expected_rows: &[Map<String, Value>],
+    snapshot: &NetworkSnapshot,
+    reference_snapshot: &NetworkSnapshot,
+) -> Result<(), String> {
+    let mut question = DifferentialReachabilityQuestion::new();
+    if let Some(start) = params.get("startLocation").and_then(Value::as_str) {
+        question = question.with_start_location(StartLocation::node_vrf(start, DEFAULT_VRF));
+    }
+    if let Some(headers) = params.get("headers").and_then(Value::as_object) {
+        let hc = parse_header_constraint(headers)?;
+        question = question.with_headers(hc);
+    }
+    let table = question
+        .execute_snapshots(reference_snapshot, snapshot)
+        .map_err(|e| format!("differential_reachability failed: {e}"))?;
+    if expected_rows.is_empty() {
+        return Ok(());
+    }
+    check_row_count(
+        "differential_reachability count mismatch",
+        expected_rows.len(),
+        table.len(),
+    )
+}
+
+fn build_single_table_for_diff(
+    question_kind: &str,
+    params: &Map<String, Value>,
+    loaded: Option<&LoadedSnapshot>,
+    dataplane: &Dataplane,
+) -> Option<AnswerTable> {
+    match question_kind {
+        "ip_owners" => {
+            let mut q = IpOwnersQuestion::new();
+            let nodes = param_list(params, "nodes");
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            Some(q.execute(dataplane))
+        }
+        "edges" => loaded.map(|l| EdgesQuestion::new(EdgeType::Layer3).execute(&l.snapshot)),
+        "bgp_session_status" | "bgp_session_compatibility" => {
+            let mut q = BgpSessionCompatibilityQuestion::new();
+            let nodes = param_list(params, "nodes");
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            Some(q.execute(dataplane))
+        }
+        "bgp_rib" => {
+            let mut q = BgpRibQuestion::new();
+            let nodes = param_list(params, "nodes");
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            Some(q.execute(dataplane))
+        }
+        "isis_edges" => Some(IsisEdgesQuestion::new().execute(dataplane)),
+        "vxlan_edges" => Some(VxlanEdgesQuestion::new().execute(dataplane)),
+        "evpn_rib" => Some(EvpnRibQuestion::new().execute(dataplane)),
+        "undefined_references" => {
+            loaded.map(|l| UndefinedReferencesQuestion::new().execute(&l.snapshot))
+        }
+        "unused_structures" => loaded.map(|l| UnusedStructuresQuestion::new().execute(&l.snapshot)),
+        _ => None,
+    }
+}
+
+fn normalize_batfish_presence(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase().replace([' ', '-'], "_");
+    match lower.as_str() {
+        "only_in_snapshot" | "only_in_candidate" => "only_in_candidate".to_string(),
+        "only_in_reference" => "only_in_reference".to_string(),
+        "in_both" | "both" => "both".to_string(),
+        _ => lower,
+    }
+}
+
+fn normalize_diff_column_name(raw: &str) -> String {
+    if raw.eq_ignore_ascii_case("KeyPresence")
+        || raw.eq_ignore_ascii_case("Entry_Presence")
+        || raw.eq_ignore_ascii_case("key_presence")
+    {
+        return "key_presence".to_string();
+    }
+    let snake = raw.to_ascii_lowercase().replace('-', "_");
+    if let Some(rest) = snake.strip_prefix("snapshot_") {
+        return format!("candidate_{rest}");
+    }
+    snake
+}
+
+fn run_generic_differential_case(
+    question_kind: &str,
+    params: &Map<String, Value>,
+    expected_rows: &[Map<String, Value>],
+    loaded: &LoadedSnapshot,
+    dataplane: &Dataplane,
+    reference_loaded: Option<&LoadedSnapshot>,
+    reference_dp: &Dataplane,
+) -> Option<Result<(), String>> {
+    let ref_table =
+        build_single_table_for_diff(question_kind, params, reference_loaded, reference_dp)?;
+    let cand_table = build_single_table_for_diff(question_kind, params, Some(loaded), dataplane)?;
+    let diff = diff_tables(&ref_table, &cand_table, &TableDiffOptions::default());
+
+    if expected_rows.is_empty() {
+        return Some(Ok(()));
+    }
+
+    for exp in expected_rows {
+        let matched = diff.rows().iter().any(|act| {
+            exp.iter().all(|(col, val)| {
+                let norm_col = normalize_diff_column_name(col);
+                let exp_str = match val {
+                    Value::String(s) => s.clone(),
+                    Value::Object(obj) => obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    other => other.to_string(),
+                };
+                let act_str = row_str(act, &norm_col);
+                if norm_col == "key_presence" {
+                    act_str.eq_ignore_ascii_case(&normalize_batfish_presence(&exp_str))
+                } else {
+                    act_str.eq_ignore_ascii_case(&exp_str)
+                }
+            })
+        });
+        if !matched {
+            return Some(Err(format!(
+                "missing expected generic differential row {exp:?} for '{question_kind}'; actual_count={}",
+                diff.len()
+            )));
+        }
+    }
+
+    Some(check_row_count(
+        &format!("differential '{question_kind}' count mismatch"),
+        expected_rows.len(),
+        diff.len(),
+    ))
+}
+
 fn run_ip_owners_case(
     params: &Map<String, Value>,
     expected_rows: &[Map<String, Value>],
@@ -2846,7 +3018,7 @@ mod tests {
         ($loaded:expr, $dp:expr, $ref_dp:expr; $( $kind:literal, $diff:expr, $params:expr, [$($row:expr),* $(,)?] => $ok:expr ; )*) => {{
             $(
                 let rows: Vec<Map<String, Value>> = vec![$($row),*].into_iter().map(jmap).collect();
-                let res = execute_case($kind, None, $kind, $diff, &jmap($params), &rows, None, $loaded, $dp, $ref_dp);
+                let res = execute_case($kind, None, $kind, $diff, &jmap($params), &rows, None, $loaded, $dp, None, $ref_dp);
                 let expected = if $ok { CaseStatus::Passed } else { CaseStatus::Failed };
                 assert_eq!(res.status, expected, "{} (diff={}): {:?}", $kind, $diff, res.detail);
             )*
@@ -3310,6 +3482,42 @@ mod tests {
             "isis_edges", false, json!({}), [json!({})] => false;
             "evpn_rib", false, json!({}), [json!({})] => false;
             "vxlan_edges", false, json!({}), [json!({})] => false;
+        );
+
+        // Generic table-diff oracle: ip_owners differential between ref and live.
+        let ip_diff_res = execute_case(
+            "generic_diff_ip_owners",
+            None,
+            "ip_owners",
+            true,
+            &Map::new(),
+            &[],
+            None,
+            &loaded_live,
+            &dp_live,
+            Some(&loaded_ref),
+            Some(&dp_ref),
+        );
+        assert_eq!(ip_diff_res.status, CaseStatus::Passed, "{ip_diff_res:?}");
+
+        // Differential reachability oracle with two snapshots.
+        let reach_diff_res = execute_case(
+            "diff_reachability",
+            None,
+            "differential_reachability",
+            true,
+            &Map::new(),
+            &[],
+            None,
+            &loaded_live,
+            &dp_live,
+            Some(&loaded_ref),
+            Some(&dp_ref),
+        );
+        assert_eq!(
+            reach_diff_res.status,
+            CaseStatus::Passed,
+            "{reach_diff_res:?}"
         );
     }
 }

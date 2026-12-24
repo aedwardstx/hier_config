@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "name": "differential_change_validation_mcdc",
+  "description": "Synthetic base-vs-candidate differential change validation scenario exercising ACL exposure widening, route withdrawal, and differential reachability across perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "edge1",
+      "platform": "CISCO_IOS",
+      "config": "hostname edge1\nip ssh version 2\ninterface Loopback0\n  ip address 192.0.2.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 198.51.100.1 255.255.255.252\n  ip access-group EDGE_IN in\n  mtu 1500\ninterface GigabitEthernet0/1\n  ip address 198.51.100.5 255.255.255.252\n  mtu 1500\nip access-list extended EDGE_IN\n  10 permit tcp 198.51.100.0 0.0.0.3 any eq 443\n  20 deny tcp 198.51.100.0 0.0.0.3 any eq 22\n  30 deny ip any any\nip route 203.0.113.0 255.255.255.0 198.51.100.6\nline vty 0 4\n  transport input ssh\n"
+    },
+    {
+      "name": "core1",
+      "platform": "CISCO_IOS",
+      "config": "hostname core1\nip ssh version 2\ninterface Loopback0\n  ip address 203.0.113.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 198.51.100.6 255.255.255.252\n  mtu 1500\nip route 192.0.2.0 255.255.255.0 198.51.100.5\nip route 198.51.100.0 255.255.255.252 198.51.100.5\nline vty 0 4\n  transport input ssh\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "edge1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "core1",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "edge1",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "198.51.100.2/32",
+        "dst_ip": "203.0.113.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": ["accepted"],
+        "forbidden_dispositions": ["denied_in", "no_route"]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "edge1",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "198.51.100.2/32",
+        "dst_ip": "203.0.113.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": ["denied_in"],
+        "forbidden_dispositions": ["accepted"]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["edge1"],
+        "network": "203.0.113.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "widen_ssh_exposure",
+      "condition": "acl_permit_22",
+      "replace_cli": {
+        "device": "edge1",
+        "target": "  20 deny tcp 198.51.100.0 0.0.0.3 any eq 22",
+        "replacement": "  20 permit tcp 198.51.100.0 0.0.0.3 any eq 22"
+      },
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "edge1",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "198.51.100.2/32",
+            "dst_ip": "203.0.113.1/32",
+            "ip_protocol": "tcp",
+            "dst_port": 22
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": ["accepted"],
+            "forbidden_dispositions": ["denied_in"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "withdraw_core_route",
+      "condition": "route_withdrawn",
+      "replace_cli": {
+        "device": "edge1",
+        "target": "ip route 203.0.113.0 255.255.255.0 198.51.100.6\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "edge1",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "198.51.100.2/32",
+            "dst_ip": "203.0.113.1/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": ["no_route"],
+            "forbidden_dispositions": ["accepted"]
+          }
+        }
+      ]
+    }
+  ]
+}

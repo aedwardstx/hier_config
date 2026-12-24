@@ -339,7 +339,24 @@ hcfg query --describe bgp-session-compatibility
 hcfg q bgp-session-compatibility -s ./fabric --where "status != UNIQUE_MATCH"
 hcfg q routes -s ./fabric --node wan-edge-1 --select node,network,protocol,next_hop_ip --sort network:asc --limit 20
 hcfg q mpls-lfib -s ./sp-core --param vrf=CUSTOMER_A --output json
+
+# Differential comparison between a baseline (--reference) and candidate (-s) snapshot
+hcfg q routes --reference ./running -s ./intended --output json
+hcfg q reachability --reference ./running -s ./intended --assert-zero-results
+
+# What-if fork comparison (deactivates nodes/interfaces or merges added configs in-memory)
+hcfg q routes -s ./running --fork '{"deactivate_nodes":["r2"]}' --include-unchanged
+hcfg q bgp-session-compatibility -s ./running --fork forks/link_down.json --exclude-one-table-keys --assert-num-results 0
 ```
+
+Differential & count-assertion flags on `query`:
+
+- `--reference <DIR|FILE>` — Baseline snapshot for two-snapshot comparison (exits with code `2` if any diff rows are present, unless overridden by `--assert-zero-results` / `--assert-num-results`)
+- `--fork <JSON|FILE>` — What-if `SnapshotFork` JSON spec (inline `{...}` or file path); without `--reference`, compares `-s` (baseline) against its fork (candidate)
+- `--include-unchanged` — Retain unchanged rows in differential output
+- `--exclude-one-table-keys` — Inner-join diff (omit keys present in only one snapshot)
+- `--assert-zero-results` — Exit with code `2` if the final (post-`--where`/`--limit`) table has any rows
+- `--assert-num-results <N>` — Exit with code `2` unless the final table has exactly `N` rows
 
 ---
 
@@ -347,11 +364,13 @@ hcfg q mpls-lfib -s ./sp-core --param vrf=CUSTOMER_A --output json
 
 #### `audit`
 
-Evaluate a `NetworkAuditSuite` JSON policy file against a snapshot.
+Evaluate a `NetworkAuditSuite` JSON policy file against a snapshot, or differentially across two snapshots (`--reference` / `--fork`). Assertions with `"severity": "soft"` emit `[WARN]` in text output, `"level": "warning"` in SARIF, and `<system-out>` (without `<failure>`) in JUnit, without failing the exit code.
 
 ```bash
 hcfg audit -s ./fabric --policy audits/prod_invariants.json --require-proven --output sarif
 hcfg audit -s ./fabric --policy audits/prod_invariants.json --output junit
+hcfg audit --reference ./running -s ./intended --policy audits/change_gate.json --output sarif
+hcfg audit -s ./running --fork '{"deactivate_nodes":["spine1"]}' --policy audits/resilience.json
 ```
 
 #### `index`

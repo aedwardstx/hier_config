@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Differential analysis oracle, synthetic scenario, and docs** (`hier_config_batfish_compat`, `testdata/scenarios/native/differential_change_validation_mcdc.json`, `docs/`): wired generic `diff_tables` and `differential_reachability` support into `BatfishRefTestRunner`, added the `differential_change_validation_mcdc.json` perturbation scenario, and documented two-snapshot differential analysis, `SnapshotFork` what-if workflows, soft assertions, and the 11 new audit assertions in `docs/user/cli.md`, `docs/experimental/network-analysis.md`, and `docs/experimental/batfish-comparison.md`.
 - **CLI differential queries, what-if forks, count assertions, soft audit severity, and 11 new audit assertions** (`hier_config_questions`, `hier_config_runtime`, `hier_config_cli`):
   - `hcfg query` and `hcfg audit` accept `--reference <DIR|FILE>` and `--fork <JSON|FILE>` (mutually exclusive) for CI two-snapshot differential analysis; `hcfg query` also supports `--include-unchanged`, `--exclude-one-table-keys`, `--assert-zero-results`, and `--assert-num-results <N>` (exit code `2` on non-empty diff or assertion mismatch).
   - Soft audit assertions (`severity: "soft"`): `AuditFinding::is_soft()`, `AuditReport::soft_failed_count`, `[WARN]` text output, SARIF `"level": "warning"`, and JUnit `<system-out>` warning without `<failure>` or non-zero exit.

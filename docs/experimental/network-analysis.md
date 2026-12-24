@@ -221,6 +221,14 @@ for row in diff_table.rows():
 
 Pass `context_snapshot=snapshot` to clone peer devices, hosts, and Layer 1 wiring into both the before and after snapshots while replacing `device_name` with the running and future configurations.
 
+### Two-Snapshot Differential Analysis & What-If Forks
+
+Every question in the catalog can be executed differentially across a **reference** (baseline) and **candidate** (proposed) snapshot via `dispatch_question_differential`, `hcfg query --reference <REF> -s <CAND>`, `POST /api/v1/snapshots/{id}/questions` (with `"reference": "<ref_id>"`), or the MCP `query_topology_and_ribs` tool:
+
+- **Generic Table Diff (`diff_tables`):** Classifies columns into `key`, `value`, and `info` roles (`AnswerColumn.role`), joins on keys with `key_presence` (`both`, `only_in_candidate`, `only_in_reference`), emits `candidate_*` / `reference_*` value columns, flags duplicate keys (`ambiguous_key`), and supports `include_unchanged`, `include_one_table_keys`, and post-diff `exclusions`.
+- **Specialized Cross-Snapshot Questions:** `reachability` (with `ignore_filters`, transit-node path constraints, `invert_search`, `max_traces`, and per-snapshot trace counts), `differential_traceroute` (side-by-side flow trace reporting the first divergent hop), `compare_filters`, `search_filters` (`increased`/`decreased` permitted header space), `compare_route_policies`, and `compare_peer_group_policies`.
+- **Copy-on-Write What-If Forks (`SnapshotFork`):** Deactivate or restore nodes/interfaces, drop Layer 1 links, and merge added/overwritten device configs in memory (`LoadedDataset::fork`, `hcfg query --fork`, `POST /api/v1/snapshots/{id}/fork`, MCP `fork_snapshot` / `delete_snapshot`). Forks compose cleanly when restoring deactivations on a fork-of-a-fork.
+
 ## ACL Evaluation, Shadowing, and Config Hygiene
 
 Evaluate ACLs against a specific packet or scan for shadowed / unreachable filter lines across the snapshot:
@@ -396,6 +404,23 @@ diff_report = (
 )
 diff_report.raise_for_failure()
 ```
+
+#### Soft Assertions, `pybatfish` Parity & Beyond-Batfish Assertions
+
+Any assertion in a `NetworkAuditSuite` can be marked `"severity": "soft"` (warning-only: tracked in `AuditReport.soft_failed_count`, rendered as `[WARN]` in text, `"level": "warning"` in SARIF, and `<system-out>` in JUnit without failing CI).
+
+| Assertion (`NetworkAssertion`) | Scope | Parity / Capability |
+|---|---|---|
+| `no_duplicate_router_ids` | Single snapshot | `pybatfish` `assert_no_duplicate_router_ids` (BGP/OSPF/IS-IS) |
+| `filter_has_no_unreachable_lines` | Single snapshot | `pybatfish` `assert_filter_has_no_unreachable_lines` (scoped by node/filter) |
+| `has_route` / `has_no_route` | Single snapshot | `pybatfish` `assert_has_route` / `assert_has_no_route` |
+| `zone_segmentation` | Single snapshot | **Beyond Batfish** — symbolic inter-zone isolation matrix |
+| `no_new_exposure` | Differential | **Beyond Batfish** — fails on any newly permitted flow in candidate vs reference |
+| `route_stability` | Differential | **Beyond Batfish** — bounds FIB churn (`max_changes`) across snapshots |
+| `fhrp_consistency` | Single snapshot | **Beyond Batfish** — VRRP/HSRP VIP agreement and single-active gateway check |
+| `management_baseline` | Single snapshot | **Beyond Batfish** — SSHv2, VTY ACLs, no Telnet/HTTP hardening |
+| `mtu_consistency` | Single snapshot | **Beyond Batfish** — L3 link endpoint MTU agreement and optional `min_mtu` floor |
+| `n_minus_one_resilience` | Single snapshot | **Beyond Batfish** — N-1 link/node single-point-of-failure check |
 
 ## Assertions for CI and Pre-Change Gates
 
