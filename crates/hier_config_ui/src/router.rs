@@ -235,6 +235,7 @@ fn run_question_with_params(
             question,
             nodes,
             params,
+            ..Default::default()
         },
     )
 }

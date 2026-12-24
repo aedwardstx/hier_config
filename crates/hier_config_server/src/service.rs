@@ -13,7 +13,7 @@ use hier_config_questions::{
     AuditReport, LazySnapshotStats, NetworkAuditSuite, NodeTarget, Packet, PolicyPathReport,
 };
 use hier_config_questions_core::{
-    EpistemicVerdict, HeaderConstraint, UnknownsLedger, UnknownsLedgerQuestion,
+    EpistemicVerdict, HeaderConstraint, TableDiffOptions, UnknownsLedger, UnknownsLedgerQuestion,
 };
 use hier_config_viz::builder::{build_lens_graph_core, project_from_lens_core};
 use hier_config_viz::{
@@ -28,7 +28,9 @@ use hier_config_runtime::assertions::{
     AssertionsResponse, ConfigCitationDto, evaluate_assertions_scoped, run_assertions_explicit,
 };
 use hier_config_runtime::datasets::{DatasetCatalogEntry, DatasetKind, LoadedDataset, PresetQuery};
-use hier_config_runtime::questions::{dispatch_question, expand_node_patterns};
+use hier_config_runtime::questions::{
+    dispatch_question, dispatch_question_differential, expand_node_patterns,
+};
 use hier_config_runtime::reachability::{
     FlowChangeDto, ReachabilityAnalyzeRequest, ReachabilityAnalyzeResponse, ResolveEndpointRequest,
     ResolveEndpointResponse, analyze_reachability as run_reachability_engine,
@@ -37,6 +39,7 @@ use hier_config_runtime::reachability::{
 use hier_config_runtime::relationships::{RelationshipsResponse, build_relationships_scoped};
 use hier_config_runtime::sarif::audit_report_to_sarif;
 use hier_config_runtime::{Capability, Principal, ServerError};
+use hier_config_topology::SnapshotFork;
 
 use crate::diagnostics::DiagnosticsSink;
 use crate::registry::{GraphCacheKey, LensCoreCacheKey, SnapshotRegistry};
@@ -199,6 +202,30 @@ pub struct QuestionRequest {
     /// Optional extra parameters (e.g. `{"vrf": "default", "prefix": "10.0.0.0/8"}`).
     #[serde(default)]
     pub params: serde_json::Value,
+    /// Optional reference snapshot ID. When set, the answer is a differential table
+    /// comparing this snapshot (candidate) against the reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// Differential only: also emit rows that are identical in both snapshots.
+    #[serde(default)]
+    pub include_unchanged: bool,
+    /// Differential only: emit rows whose key exists in one snapshot only (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_one_table_keys: Option<bool>,
+}
+
+/// Request payload for `fork_snapshot`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ForkSnapshotRequest {
+    /// Optional ID for the fork; defaults to `fork:<base>:<n>`.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// What-if fork specification (deactivations, restored items, and `add_files`).
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
+    pub spec: SnapshotFork,
 }
 
 /// Response payload for `run_question`.
@@ -217,6 +244,9 @@ pub struct QuestionResponse {
     pub stats: LazySnapshotStatsDto,
     /// Monotonic server revision.
     pub revision: u64,
+    /// Reference snapshot ID when the answer is a differential table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
 }
 
 /// Request payload for concrete packet tracing (`trace_flow` and `policy_path`).
@@ -448,6 +478,57 @@ impl ApplicationService {
             .registry
             .load_directory(path, id_override, name_override)?;
         Ok(self.build_summary(&ds))
+    }
+
+    /// Forks snapshot `base_id` into a new what-if snapshot (deactivated nodes, interfaces,
+    /// links, and optional `add_files` overlay validated against the sandbox).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] on insufficient permissions, unknown base snapshot, sandbox
+    /// violation, an existing target ID, or an invalid fork specification.
+    pub fn fork_snapshot(
+        &self,
+        principal: &Principal,
+        base_id: &str,
+        req: &ForkSnapshotRequest,
+    ) -> Result<SnapshotSummary, ServerError> {
+        principal.require(Capability::ReadOnly)?;
+        let base = self.registry.get(base_id)?;
+        let mut spec = req.spec.clone();
+        if let Some(path) = &spec.add_files {
+            let requested = path.to_str().ok_or_else(|| {
+                ServerError::BadRequest("add_files path must be valid UTF-8".to_string())
+            })?;
+            spec.add_files = Some(self.registry.resolve_allowed_directory(requested)?);
+        }
+        let id = match &req.id {
+            Some(id) => {
+                if self.registry.get(id).is_ok() {
+                    return Err(ServerError::BadRequest(format!(
+                        "snapshot '{id}' is already loaded"
+                    )));
+                }
+                id.clone()
+            }
+            None => (1_u64..=u64::from(u32::MAX))
+                .map(|n| format!("fork:{base_id}:{n}"))
+                .find(|candidate| self.registry.get(candidate).is_err())
+                .unwrap_or_else(|| format!("fork:{base_id}")),
+        };
+        let forked = base.fork(id, &spec)?;
+        let ds = self.registry.insert(forked);
+        Ok(self.build_summary(&ds))
+    }
+
+    /// Removes a loaded snapshot (requires [`Capability::Mutate`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Forbidden`] or [`ServerError::NotFound`].
+    pub fn delete_snapshot(&self, principal: &Principal, id: &str) -> Result<(), ServerError> {
+        principal.require(Capability::Mutate)?;
+        self.registry.remove(id)
     }
 
     /// Lists all currently loaded snapshots.
@@ -739,7 +820,25 @@ impl ApplicationService {
     ) -> Result<QuestionResponse, ServerError> {
         let ds = self.read_dataset(principal, snapshot_id)?;
         let net = &*ds.network;
-        let table = dispatch_question(&ds, &req.question, &req.nodes, &req.params)?;
+        let table = match &req.reference {
+            Some(reference_id) => {
+                let reference = self.read_dataset(principal, reference_id)?;
+                let options = TableDiffOptions {
+                    include_one_table_keys: req.include_one_table_keys.unwrap_or(true),
+                    include_unchanged: req.include_unchanged,
+                    ..TableDiffOptions::default()
+                };
+                dispatch_question_differential(
+                    &reference,
+                    &ds,
+                    &req.question,
+                    &req.nodes,
+                    &req.params,
+                    &options,
+                )?
+            }
+            None => dispatch_question(&ds, &req.question, &req.nodes, &req.params)?,
+        };
         let row_count = table.rows().len();
         let table_json = to_json_val(&table)?;
         let verdict = if ds.is_large_lazy_fleet() {
@@ -759,12 +858,17 @@ impl ApplicationService {
         };
 
         Ok(QuestionResponse {
-            question: req.question.clone(),
+            question: if req.reference.is_some() {
+                table.question().to_string()
+            } else {
+                req.question.clone()
+            },
             table: table_json,
             row_count,
             epistemic_verdict: format_verdict(verdict).to_string(),
             stats: ds.lazy_stats().into(),
             revision: self.registry.revision(),
+            reference: req.reference.clone(),
         })
     }
 

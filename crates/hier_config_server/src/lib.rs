@@ -50,9 +50,10 @@ pub use segmentation_api::{
 };
 pub use service::{
     ApplicationService, AuditSuiteResponse, CreateStageRequest, DeviceModelResponse,
-    DeviceRemediationDto, DeviceStructureUsage, FleetHealthResponse, LazySnapshotStatsDto,
-    QuestionRequest, QuestionResponse, SnapshotSummary, StageCreatedResponse, StageDiffResponse,
-    StageRemediationResponse, TraceReportDto, TraceRequest, TranslateDeviceRequest,
-    TranslateDeviceResponse, parse_group_by_param, parse_layout_mode_param, parse_lens_param,
+    DeviceRemediationDto, DeviceStructureUsage, FleetHealthResponse, ForkSnapshotRequest,
+    LazySnapshotStatsDto, QuestionRequest, QuestionResponse, SnapshotSummary, StageCreatedResponse,
+    StageDiffResponse, StageRemediationResponse, TraceReportDto, TraceRequest,
+    TranslateDeviceRequest, TranslateDeviceResponse, parse_group_by_param, parse_layout_mode_param,
+    parse_lens_param,
 };
 pub use streaming::{FleetScanKind, STREAMING_BATCH_SIZE, ScanJobSnapshot, StreamingScanManager};

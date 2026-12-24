@@ -77,10 +77,10 @@ use crate::mcp::mcp_http_handler;
 use crate::registry::{AppState, ModelEvent};
 use crate::service::{
     ApplicationService, CreateStageRequest, DeviceModelResponse, FleetHealthResponse,
-    LazySnapshotStatsDto, QuestionRequest, QuestionResponse, ReloadSnapshotResponse,
-    SnapshotSummary, StageCreatedResponse, StageDiffResponse, StageRemediationResponse,
-    TraceRequest, TranslateDeviceRequest, TranslateDeviceResponse, parse_group_by_param,
-    parse_layout_mode_param, parse_lens_param, to_json_val,
+    ForkSnapshotRequest, LazySnapshotStatsDto, QuestionRequest, QuestionResponse,
+    ReloadSnapshotResponse, SnapshotSummary, StageCreatedResponse, StageDiffResponse,
+    StageRemediationResponse, TraceRequest, TranslateDeviceRequest, TranslateDeviceResponse,
+    parse_group_by_param, parse_layout_mode_param, parse_lens_param, to_json_val,
 };
 #[cfg(feature = "openapi")]
 use crate::service::{AuditSuiteResponse, DeviceRemediationDto, DeviceStructureUsage};
@@ -210,6 +210,8 @@ pub struct AuditQuery {
         load_directory,
         list_snapshots,
         get_snapshot_summary,
+        delete_snapshot,
+        fork_snapshot,
         get_snapshot_stats,
         reload_snapshot,
         list_devices,
@@ -260,6 +262,7 @@ pub struct AuditQuery {
         TranslateDeviceRequest,
         TranslateDeviceResponse,
         QuestionRequest,
+        ForkSnapshotRequest,
         QuestionResponse,
         crate::compliance_api::ComplianceAnalyzeRequest,
         crate::segmentation_api::SegmentationApiRequest,
@@ -355,7 +358,11 @@ pub fn build_router_with_ui(state: Arc<AppState>, ui_router: Router) -> Router {
         .route("/api/v1/datasets/load", post(load_dataset))
         .route("/api/v1/datasets/load-directory", post(load_directory))
         .route("/api/v1/snapshots", get(list_snapshots))
-        .route("/api/v1/snapshots/{id}", get(get_snapshot_summary))
+        .route(
+            "/api/v1/snapshots/{id}",
+            get(get_snapshot_summary).delete(delete_snapshot),
+        )
+        .route("/api/v1/snapshots/{id}/fork", post(fork_snapshot))
         .route("/api/v1/snapshots/{id}/stats", get(get_snapshot_stats))
         .route("/api/v1/snapshots/{id}/reload", post(reload_snapshot))
         .route("/api/v1/snapshots/{id}/events", get(snapshot_events_sse))
@@ -803,6 +810,7 @@ async fn snapshot_events_sse(
         };
         let matches = match &ev {
             ModelEvent::SnapshotReloaded { snapshot_id, .. }
+            | ModelEvent::SnapshotRemoved { snapshot_id, .. }
             | ModelEvent::FactsUpdated { snapshot_id, .. }
             | ModelEvent::StageUpdated { snapshot_id, .. } => snapshot_id == &id,
         };
@@ -927,6 +935,40 @@ async fn translate_device(
             Err(HttpError(err))
         }
     }
+}
+
+#[cfg_attr(feature = "openapi", utoipa::path(
+    post,
+    path = "/api/v1/snapshots/{id}/fork",
+    params(("id" = String, Path, description = "Base snapshot ID")),
+    request_body = ForkSnapshotRequest,
+    responses((status = 200, description = "Forked what-if snapshot summary", body = SnapshotSummary))
+))]
+async fn fork_snapshot(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+    Json(req): Json<ForkSnapshotRequest>,
+) -> Result<Json<SnapshotSummary>, HttpError> {
+    let svc = state.service();
+    Ok(Json(
+        run_blocking(move || svc.fork_snapshot(&principal, &id, &req)).await?,
+    ))
+}
+
+#[cfg_attr(feature = "openapi", utoipa::path(
+    delete,
+    path = "/api/v1/snapshots/{id}",
+    params(("id" = String, Path, description = "Snapshot ID")),
+    responses((status = 204, description = "Snapshot removed"))
+))]
+async fn delete_snapshot(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, HttpError> {
+    state.service().delete_snapshot(&principal, &id)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg_attr(feature = "openapi", utoipa::path(

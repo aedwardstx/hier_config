@@ -675,6 +675,7 @@ mod tests {
             }),
             stats,
             revision: 1,
+            reference: None,
         };
         let data = StudioPageData {
             principal: Principal::local_default(false),

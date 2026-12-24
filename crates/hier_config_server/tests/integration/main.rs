@@ -6,6 +6,7 @@
 mod common;
 mod credentials_api;
 mod diagnostics_capture;
+mod differential_api;
 mod graph_cache_and_etag;
 mod inventory_and_detection;
 mod memory_bounds;

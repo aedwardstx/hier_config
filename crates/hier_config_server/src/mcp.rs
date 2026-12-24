@@ -19,9 +19,12 @@ use hier_config_runtime::reachability::{
 };
 use hier_config_runtime::{Capability, Principal, ServerError};
 
+use hier_config_topology::SnapshotFork;
+
 use crate::registry::AppState;
 use crate::service::{
-    ApplicationService, CreateStageRequest, QuestionRequest, TraceRequest, parse_lens_param,
+    ApplicationService, CreateStageRequest, ForkSnapshotRequest, QuestionRequest, TraceRequest,
+    parse_lens_param,
 };
 
 /// JSON-RPC 2.0 request envelope for MCP.
@@ -239,8 +242,27 @@ fn list_mcp_tools(principal: &Principal) -> Vec<Value> {
                 "snapshot_id": { "type": "string" },
                 "question": { "type": "string" },
                 "nodes": { "type": "array", "items": { "type": "string" } },
-                "params": { "type": "object", "description": "Question-specific filter parameters (vrf, prefix, ip, dst_ip, dst_port, protocol, required_transit_nodes, forbidden_transit_nodes, etc.)." }
+                "params": { "type": "object", "description": "Question-specific filter parameters (vrf, prefix, ip, dst_ip, dst_port, protocol, required_transit_nodes, forbidden_transit_nodes, etc.)." },
+                "reference": { "type": "string", "description": "Optional reference snapshot ID; returns a differential table (snapshot_id is the candidate)." },
+                "include_unchanged": { "type": "boolean", "description": "Differential only: include rows identical in both snapshots." },
+                "include_one_table_keys": { "type": "boolean", "description": "Differential only: include rows present in one snapshot only (default true)." }
             }),
+        ),
+        tool_def(
+            "fork_snapshot",
+            "Fork a loaded snapshot into a what-if snapshot: deactivate nodes, interfaces, or links, restore inherited items, or overlay add_files configs from a sandbox-allowed directory.",
+            &["snapshot_id"],
+            json!({
+                "snapshot_id": { "type": "string", "description": "Base snapshot ID." },
+                "new_snapshot_id": { "type": "string", "description": "Optional fork ID (default fork:<base>:<n>)." },
+                "spec": { "type": "object", "description": "SnapshotFork spec: deactivate_nodes, restore_nodes, deactivate_interfaces ([{node, interface}]), restore_interfaces, deactivate_links, add_files, overwrite." }
+            }),
+        ),
+        tool_def(
+            "delete_snapshot",
+            "Remove a loaded snapshot (for example a what-if fork) from the registry. Requires mutate capability.",
+            &["snapshot_id"],
+            json!({ "snapshot_id": { "type": "string" } }),
         ),
         tool_def(
             "resolve_network_endpoint",
@@ -613,6 +635,18 @@ fn create_stage_with_patches(
     )
 }
 
+fn parse_fork_request(args: &Value) -> Result<ForkSnapshotRequest, ServerError> {
+    let spec = match args.get("spec").filter(|v| !v.is_null()) {
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| ServerError::BadRequest(format!("invalid fork spec: {e}")))?,
+        None => SnapshotFork::default(),
+    };
+    Ok(ForkSnapshotRequest {
+        id: opt_str(args, "new_snapshot_id").map(ToString::to_string),
+        spec,
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 fn execute_mcp_tool(
     svc: &ApplicationService,
@@ -643,15 +677,33 @@ fn execute_mcp_tool(
             sid()?,
             required_str(args, "device")?,
         )?),
-        "query_topology_and_ribs" => to_pretty_json(&svc.run_question(
-            principal,
-            sid()?,
-            &QuestionRequest {
-                question: required_str(args, "question")?.to_string(),
-                nodes: arg_str_list(args, "nodes"),
-                params: args.get("params").cloned().unwrap_or(Value::Null),
-            },
-        )?),
+        "query_topology_and_ribs" => to_pretty_json(
+            &svc.run_question(
+                principal,
+                sid()?,
+                &QuestionRequest {
+                    question: required_str(args, "question")?.to_string(),
+                    nodes: arg_str_list(args, "nodes"),
+                    params: args.get("params").cloned().unwrap_or(Value::Null),
+                    reference: opt_str(args, "reference").map(ToString::to_string),
+                    include_unchanged: args
+                        .get("include_unchanged")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    include_one_table_keys: args
+                        .get("include_one_table_keys")
+                        .and_then(Value::as_bool),
+                },
+            )?,
+        ),
+        "fork_snapshot" => {
+            to_pretty_json(&svc.fork_snapshot(principal, sid()?, &parse_fork_request(args)?)?)
+        }
+        "delete_snapshot" => {
+            let id = sid()?;
+            svc.delete_snapshot(principal, id)?;
+            to_pretty_json(&json!({ "deleted": id }))
+        }
         "resolve_network_endpoint" => to_pretty_json(&svc.resolve_endpoint(
             principal,
             sid()?,

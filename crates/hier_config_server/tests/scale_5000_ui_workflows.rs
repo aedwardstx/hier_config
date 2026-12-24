@@ -220,6 +220,7 @@ fn scale_5000_device_all_ui_workflows_stay_responsive_and_bounded() {
                 question: "node_properties".to_string(),
                 nodes: Vec::new(),
                 params: serde_json::Value::Null,
+                ..Default::default()
             },
         )
         .expect("node_properties");
@@ -239,6 +240,7 @@ fn scale_5000_device_all_ui_workflows_stay_responsive_and_bounded() {
                     "distinct": true,
                     "max_devices": 64
                 }),
+                ..Default::default()
             },
         )
         .expect("neutral_query");
@@ -258,6 +260,7 @@ fn scale_5000_device_all_ui_workflows_stay_responsive_and_bounded() {
                 question: "detect_loops".to_string(),
                 nodes: Vec::new(),
                 params: serde_json::Value::Null,
+                ..Default::default()
             },
         )
         .expect("unscoped detect_loops");
@@ -276,6 +279,7 @@ fn scale_5000_device_all_ui_workflows_stay_responsive_and_bounded() {
                 question: "bgp_session_compatibility".to_string(),
                 nodes: vec!["site01-.*".to_string()],
                 params: serde_json::Value::Null,
+                ..Default::default()
             },
         )
         .expect("broad regex bgp_session_compatibility");

@@ -160,6 +160,13 @@ pub enum ModelEvent {
         /// Monotonic server revision.
         revision: u64,
     },
+    /// A snapshot was removed from the registry.
+    SnapshotRemoved {
+        /// Snapshot identifier.
+        snapshot_id: String,
+        /// Monotonic server revision.
+        revision: u64,
+    },
     /// An ephemeral what-if stage session was created or removed.
     StageUpdated {
         /// Snapshot identifier.
@@ -945,6 +952,45 @@ impl SnapshotRegistry {
             self.hydrated_cache_max_bytes,
         )?;
         Ok(self.insert(ds))
+    }
+
+    /// Resolves `requested_path` against the configured sandbox allowlist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::PathSandboxViolation`] if the path escapes allowed roots, or
+    /// [`ServerError::NotFound`] if the directory does not exist.
+    pub fn resolve_allowed_directory(&self, requested_path: &str) -> Result<PathBuf, ServerError> {
+        resolve_allowed_directory(&self.allowed_roots, requested_path)
+    }
+
+    /// Removes a loaded snapshot, its derived caches, and its stage sessions, and emits
+    /// `SnapshotRemoved`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::NotFound`] if `id` is not loaded.
+    pub fn remove(&self, id: &str) -> Result<(), ServerError> {
+        let removed = self
+            .snapshots
+            .write()
+            .map_err(|_| ServerError::Internal("snapshot registry lock poisoned".to_string()))?
+            .remove(id);
+        if removed.is_none() {
+            return Err(ServerError::NotFound(format!(
+                "snapshot '{id}' is not loaded"
+            )));
+        }
+        if let Ok(mut guard) = self.stages.write() {
+            guard.retain(|_, session| session.snapshot_id != id);
+        }
+        self.invalidate_caches_for(id);
+        let rev = self.bump_revision();
+        let _ = self.events.send(ModelEvent::SnapshotRemoved {
+            snapshot_id: id.to_string(),
+            revision: rev,
+        });
+        Ok(())
     }
 
     /// Evicts expired ephemeral stage sessions.
