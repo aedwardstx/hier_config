@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Experimental design notes for user-provided codecs** (`docs/experimental/roadmap/pluggable-codecs.md`): registry gaps (snapshot loading bypasses `CodecRegistry`), a curated codec SDK surface, platform-hint precedence, and ranked delivery options for third-party codecs.
 - **Roadmap 2.11 — PCI DSS v4.0.1 & Purdue / `IEC 62443` Segmentation Engine (`hier_config_compliance::segmentation`, `hier_config_runtime`, `hier_config_server`, `hier_config_cli`, `hier_config_viz`, `hier_config_ui`):**
   - JSON `ZoneConduitPolicy` with zones, conduits, and selectors: `prefix`, `device`, `interface`, `vrf`, `vlan`, `description`, `fw_zone`, `host`.
   - A 27-check catalog backed by exhaustive dual-stack symbolic isolation proofs with concrete counterexamples, plus optional `N-1` failover proofs (`Req 11.4.5/11.4.6`).

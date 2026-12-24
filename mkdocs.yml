@@ -162,6 +162,7 @@ nav:
           - API, Studio UI & MCP Roadmap: experimental/roadmap/service-ui-and-mcp.md
           - Compiler, Optimizer & Ecosystem: experimental/roadmap/compiler-optimizer-and-ecosystem.md
           - Topology Visualization: experimental/roadmap/topology-visualization.md
+          - User-Provided Codecs: experimental/roadmap/pluggable-codecs.md
           - Roadmap & Landscape: experimental/roadmap/roadmap-and-landscape.md
           - Remaining Batfish Parity Backlog: experimental/roadmap/batfish-remaining-parity-backlog.md
           - Batfish Open Issues Catalog: experimental/roadmap/batfish-open-issues.md
