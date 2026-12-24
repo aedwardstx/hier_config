@@ -392,3 +392,53 @@ fn test_route_policies_question_honors_ipv6_acls() {
     assert_eq!(table.len(), 1);
     assert_row_strs(&table.rows()[0], &[("action", "PERMIT")]);
 }
+
+#[test]
+fn compare_route_policies_differential_detects_cross_snapshot_change() {
+    let reference = build_test_snapshot();
+    let candidate = build_test_snapshot();
+
+    let same = CompareRoutePoliciesQuestion::new("SAFE_IN", "SAFE_IN")
+        .execute_differential(&candidate, &reference);
+    assert!(same.is_empty());
+
+    // Candidate SAFE_IN vs reference LEAKY_IN mirrors the same-snapshot divergence.
+    let diff = CompareRoutePoliciesQuestion::new("SAFE_IN", "LEAKY_IN")
+        .execute_differential(&candidate, &reference);
+    assert_eq!(diff.len(), 1);
+    assert_row_strs(
+        &diff.rows()[0],
+        &[
+            ("Node", "edge-r1"),
+            ("Policy_A", "SAFE_IN"),
+            ("Policy_B", "LEAKY_IN"),
+            ("Action_A", "DENY"),
+            ("Action_B", "PERMIT"),
+        ],
+    );
+
+    // Nodes missing from the reference are skipped.
+    let empty_ref = NetworkSnapshot::new();
+    assert!(
+        CompareRoutePoliciesQuestion::new("SAFE_IN", "LEAKY_IN")
+            .execute_differential(&candidate, &empty_ref)
+            .is_empty()
+    );
+}
+
+#[test]
+fn compare_peer_group_policies_differential_detects_cross_snapshot_change() {
+    let reference = build_test_snapshot();
+    let candidate = build_test_snapshot();
+    let q = |a: &str, b: &str| {
+        ComparePeerGroupPoliciesQuestion::new(a, b, RoutePolicyDirection::Out)
+            .execute_differential(&candidate, &reference)
+    };
+    assert!(q("PG_SAFE", "PG_SAFE").is_empty());
+    let diff = q("PG_SAFE", "PG_EQUIV");
+    assert_eq!(diff.len(), 1);
+    assert_row_strs(
+        &diff.rows()[0],
+        &[("Action_A", "DENY"), ("Action_B", "PERMIT")],
+    );
+}

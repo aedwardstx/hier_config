@@ -17,7 +17,8 @@ use hier_config_minesweeper::{
 };
 use hier_config_minesweeper::{
     PolicyEvalOptions, PolicyTransferCache, PolicyVendorSemantics,
-    compare_peer_group_policies_with_cache, compare_route_policies_with_cache,
+    compare_peer_group_policies_across, compare_peer_group_policies_with_cache,
+    compare_route_policies_across, compare_route_policies_with_cache,
     search_route_policy_all_with_cache,
 };
 use hier_config_questions_core::{answer_columns, answer_row, impl_question_builders};
@@ -220,6 +221,29 @@ impl_question_builders!(CompareRoutePoliciesQuestion {
     set input_constraints: BgpRouteConstraints => with_input_constraints,
 });
 
+fn policy_diff_table<'a>(
+    table_name: &str,
+    witnesses: impl Iterator<Item = (&'a str, hier_config_minesweeper::RoutePolicyDiffWitness)>,
+) -> AnswerTable {
+    let columns = answer_columns! {
+        "Node": Str, "Policy_A": Str, "Policy_B": Str, "Input_Route": Obj,
+        "Action_A": Str, "Action_B": Str, "Output_A": Obj, "Output_B": Obj,
+    };
+    let rows = witnesses
+        .map(|(node, diff)| {
+            answer_row! {
+                "Node" => node, "Policy_A" => diff.policy_a, "Policy_B" => diff.policy_b,
+                "Input_Route" => route_to_answer_value(&diff.input_route),
+                "Action_A" => policy_action_name(diff.action_a),
+                "Action_B" => policy_action_name(diff.action_b),
+                "Output_A" => diff.output_a.as_ref().map_or(AnswerValue::Null, route_to_answer_value),
+                "Output_B" => diff.output_b.as_ref().map_or(AnswerValue::Null, route_to_answer_value),
+            }
+        })
+        .collect();
+    AnswerTable::new(table_name, columns).with_rows(rows)
+}
+
 fn compare_policy_diff_table(
     table_name: &str,
     snapshot: &NetworkSnapshot,
@@ -228,24 +252,31 @@ fn compare_policy_diff_table(
         &hier_config_ir::NeutralConfig,
     ) -> Option<hier_config_minesweeper::RoutePolicyDiffWitness>,
 ) -> AnswerTable {
-    let columns = answer_columns! {
-        "Node": Str, "Policy_A": Str, "Policy_B": Str, "Input_Route": Obj,
-        "Action_A": Str, "Action_B": Str, "Output_A": Obj, "Output_B": Obj,
-    };
-    let mut rows = Vec::new();
-    for (node, device) in crate::dsl::filtered_devices(snapshot, nodes) {
-        if let Some(diff) = compare(&device.neutral) {
-            rows.push(answer_row! {
-                "Node" => node.as_str(), "Policy_A" => diff.policy_a, "Policy_B" => diff.policy_b,
-                "Input_Route" => route_to_answer_value(&diff.input_route),
-                "Action_A" => policy_action_name(diff.action_a),
-                "Action_B" => policy_action_name(diff.action_b),
-                "Output_A" => diff.output_a.as_ref().map_or(AnswerValue::Null, route_to_answer_value),
-                "Output_B" => diff.output_b.as_ref().map_or(AnswerValue::Null, route_to_answer_value),
-            });
-        }
-    }
-    AnswerTable::new(table_name, columns).with_rows(rows)
+    policy_diff_table(
+        table_name,
+        crate::dsl::filtered_devices(snapshot, nodes)
+            .filter_map(|(node, device)| compare(&device.neutral).map(|w| (node.as_str(), w))),
+    )
+}
+
+fn compare_policy_diff_table_across(
+    table_name: &str,
+    candidate: &NetworkSnapshot,
+    reference: &NetworkSnapshot,
+    nodes: &[String],
+    compare: impl Fn(
+        &hier_config_ir::NeutralConfig,
+        &hier_config_ir::NeutralConfig,
+    ) -> Option<hier_config_minesweeper::RoutePolicyDiffWitness>,
+) -> AnswerTable {
+    let reference_devices = reference.devices();
+    policy_diff_table(
+        table_name,
+        crate::dsl::filtered_devices(candidate, nodes).filter_map(|(node, device)| {
+            let ref_device = reference_devices.get(node)?;
+            compare(&device.neutral, &ref_device.neutral).map(|w| (node.as_str(), w))
+        }),
+    )
 }
 
 impl CompareRoutePoliciesQuestion {
@@ -310,6 +341,35 @@ impl CompareRoutePoliciesQuestion {
                 cache,
             )
         })
+    }
+
+    /// Compares `policy_a` in `candidate` with `policy_b` in `reference` on every
+    /// selected node present in both snapshots (Batfish differential
+    /// `compareRoutePolicies`). `Policy_A`/`Action_A`/`Output_A` describe the
+    /// candidate; the `_B` columns describe the reference. Use the same name for
+    /// both policies to diff one policy across snapshots.
+    pub fn execute_differential(
+        &self,
+        candidate: &NetworkSnapshot,
+        reference: &NetworkSnapshot,
+    ) -> AnswerTable {
+        compare_policy_diff_table_across(
+            "compare_route_policies",
+            candidate,
+            reference,
+            &self.nodes,
+            |cand, refc| {
+                compare_route_policies_across(
+                    cand,
+                    refc,
+                    &self.policy_a,
+                    &self.policy_b,
+                    &self.input_constraints,
+                    &self.options_a,
+                    &self.options_b,
+                )
+            },
+        )
     }
 }
 
@@ -401,6 +461,34 @@ impl ComparePeerGroupPoliciesQuestion {
                     &self.input_constraints,
                     &self.eval_options,
                     cache,
+                )
+            },
+        )
+    }
+
+    /// Compares the `peer_group_a` pipeline in `candidate` with the `peer_group_b`
+    /// pipeline in `reference` on every selected node present in both snapshots.
+    /// The `_A` columns describe the candidate and the `_B` columns the reference.
+    pub fn execute_differential(
+        &self,
+        candidate: &NetworkSnapshot,
+        reference: &NetworkSnapshot,
+    ) -> AnswerTable {
+        let dir = to_dataplane_direction(self.direction);
+        compare_policy_diff_table_across(
+            "compare_peer_group_policies",
+            candidate,
+            reference,
+            &self.nodes,
+            |cand, refc| {
+                compare_peer_group_policies_across(
+                    cand,
+                    refc,
+                    &self.peer_group_a,
+                    &self.peer_group_b,
+                    dir,
+                    &self.input_constraints,
+                    &self.eval_options,
                 )
             },
         )

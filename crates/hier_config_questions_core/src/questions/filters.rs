@@ -571,6 +571,180 @@ impl SearchFiltersQuestion {
 
         Ok(AnswerTable::new("search_filters", columns).with_rows(rows))
     }
+
+    /// Differential search: for each ACL present (by node and name) in both
+    /// snapshots, finds a witness flow within [`Self::headers`] that the
+    /// `candidate` and `reference` versions treat differently.
+    ///
+    /// Emits up to two rows per ACL: one where only the candidate permits
+    /// (`change` = `"increased"`) and one where only the reference permits
+    /// (`change` = `"decreased"`). [`Self::action`] is not used, because both
+    /// directions are reported, mirroring Batfish's differential
+    /// `searchFilters` which returns the flows whose action changed.
+    ///
+    /// # Errors
+    /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
+    pub fn execute_differential(
+        &self,
+        candidate: &NetworkSnapshot,
+        reference: &NetworkSnapshot,
+    ) -> Result<AnswerTable, QuestionError> {
+        let max_nodes = self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES);
+        let columns = answer_columns! {
+            "node": Str, "filter_name": Str, "address_family": Str, "change": Str,
+            "witness_flow": Obj,
+            "candidate_action": Str, "candidate_matched_line": Int,
+            "reference_action": Str, "reference_matched_line": Int,
+        };
+        let mut rows = Vec::new();
+        let ref_res = Some(reference.resolutions());
+        let cand_res = Some(candidate.resolutions());
+        for (node_name, cand_dev) in candidate
+            .devices()
+            .iter()
+            .filter(|(n, _)| matches_filter_list(&self.nodes, n))
+        {
+            let Some(ref_dev) = reference.devices().get(node_name.as_str()) else {
+                continue;
+            };
+            if header_allows_ipv4(&self.headers) {
+                let ref_acls = ref_dev.neutral.ipv4_acls_or_empty();
+                for (acl_name, cand_acl) in cand_dev.neutral.ipv4_acls_or_empty() {
+                    let Some(ref_acl) = ref_acls.get(acl_name.as_ref()) else {
+                        continue;
+                    };
+                    if !matches_filter_list(&self.filters, acl_name) {
+                        continue;
+                    }
+                    let cand =
+                        expand_v4_acl_with_resolutions(&cand_dev.neutral, cand_acl, cand_res);
+                    let refr = expand_v4_acl_with_resolutions(&ref_dev.neutral, ref_acl, ref_res);
+                    if cand.lines == refr.lines {
+                        continue;
+                    }
+                    let flows = diff_acl_witnesses(
+                        &cand.lines,
+                        &refr.lines,
+                        &self.headers,
+                        max_nodes,
+                        |l| l.action,
+                        HeaderSpace::encode_ipv4_only,
+                        encode_ipv4_acl_line,
+                    )?;
+                    push_diff_rows(node_name, acl_name, "ipv4", flows, &mut rows, |f| {
+                        (test_filter(&cand, f), test_filter(&refr, f))
+                    });
+                }
+            }
+            if header_allows_ipv6(&self.headers) {
+                let ref_acls = ref_dev.neutral.ipv6_acls_or_empty();
+                for (acl_name, cand_acl) in cand_dev.neutral.ipv6_acls_or_empty() {
+                    let Some(ref_acl) = ref_acls.get(acl_name.as_ref()) else {
+                        continue;
+                    };
+                    if !matches_filter_list(&self.filters, acl_name) {
+                        continue;
+                    }
+                    let cand =
+                        expand_v6_acl_with_resolutions(&cand_dev.neutral, cand_acl, cand_res);
+                    let refr = expand_v6_acl_with_resolutions(&ref_dev.neutral, ref_acl, ref_res);
+                    if cand.lines == refr.lines {
+                        continue;
+                    }
+                    let flows = diff_acl_witnesses(
+                        &cand.lines,
+                        &refr.lines,
+                        &self.headers,
+                        max_nodes,
+                        |l| l.action,
+                        HeaderSpace::encode_ipv6_only,
+                        encode_ipv6_acl_line,
+                    )?;
+                    push_diff_rows(node_name, acl_name, "ipv6", flows, &mut rows, |f| {
+                        (test_ipv6_filter(&cand, f), test_ipv6_filter(&refr, f))
+                    });
+                }
+            }
+        }
+        Ok(AnswerTable::new("search_filters", columns).with_rows(rows))
+    }
+}
+
+/// Witness flows where only the candidate permits, and where only the reference permits.
+type DiffWitnesses = (Option<Flow>, Option<Flow>);
+
+fn permit_set<L>(
+    arena: &mut BddArena,
+    lines: &[L],
+    universe: BddId,
+    action_of: &impl Fn(&L) -> AclAction,
+    encode_line: &impl Fn(&mut BddArena, &L) -> Result<BddId, BddLimitError>,
+) -> Result<BddId, BddLimitError> {
+    let mut remaining = universe;
+    let mut permitted = BddId::FALSE;
+    for line in lines {
+        if !arena.is_sat(remaining) {
+            break;
+        }
+        let line_bdd = encode_line(arena, line)?;
+        let hit = arena.and(line_bdd, remaining)?;
+        if action_of(line) == AclAction::Permit {
+            permitted = arena.or(permitted, hit)?;
+        }
+        remaining = arena.diff(remaining, hit)?;
+    }
+    Ok(permitted)
+}
+
+fn diff_acl_witnesses<L>(
+    candidate: &[L],
+    reference: &[L],
+    headers: &HeaderConstraint,
+    max_nodes: usize,
+    action_of: impl Fn(&L) -> AclAction,
+    encode_family: impl Fn(&mut BddArena) -> Result<BddId, BddLimitError>,
+    encode_line: impl Fn(&mut BddArena, &L) -> Result<BddId, BddLimitError>,
+) -> Result<DiffWitnesses, QuestionError> {
+    let mut arena = BddArena::with_max_nodes(max_nodes);
+    let family = encode_family(&mut arena)?;
+    let header = headers.encode(&mut arena)?;
+    let universe = arena.and(family, header)?;
+    let cand = permit_set(&mut arena, candidate, universe, &action_of, &encode_line)?;
+    let refr = permit_set(&mut arena, reference, universe, &action_of, &encode_line)?;
+    let increased = arena.diff(cand, refr)?;
+    let decreased = arena.diff(refr, cand)?;
+    let witness = |b| HeaderSpace::sat_witness(&arena, b).map(|w| w.flow);
+    Ok((witness(increased), witness(decreased)))
+}
+
+fn push_diff_rows(
+    node_name: &str,
+    acl_name: &str,
+    family: &str,
+    (increased, decreased): DiffWitnesses,
+    rows: &mut Vec<AnswerRow>,
+    evaluate: impl Fn(
+        Flow,
+    ) -> (
+        hier_config_symbolic::FilterResult,
+        hier_config_symbolic::FilterResult,
+    ),
+) {
+    for (change, flow) in [("increased", increased), ("decreased", decreased)] {
+        let Some(flow) = flow else { continue };
+        let (cand, refr) = evaluate(flow);
+        rows.push(answer_row! {
+            "node" => node_name.to_owned(),
+            "filter_name" => acl_name.to_owned(),
+            "address_family" => family,
+            "change" => change,
+            "witness_flow" => flow_to_value(flow),
+            "candidate_action" => acl_action_name(cand.action),
+            "candidate_matched_line" => cand.matched_line,
+            "reference_action" => acl_action_name(refr.action),
+            "reference_matched_line" => refr.matched_line,
+        });
+    }
 }
 
 struct DeduplicatedAcls<'a> {

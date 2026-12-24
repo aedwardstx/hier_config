@@ -32,6 +32,7 @@
 pub(crate) mod as_path_dfa;
 #[allow(dead_code)]
 pub(crate) mod communities;
+mod cross_snapshot;
 #[allow(dead_code)]
 pub(crate) mod prefix_basis;
 #[allow(dead_code)]
@@ -50,6 +51,11 @@ use hier_config_ir::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use cross_snapshot::{
+    REFERENCE_NAME_PREFIX, compare_peer_group_policies_across, compare_route_policies_across,
+    merge_reference_catalog, try_compare_peer_group_policies_across,
+    try_compare_route_policies_across,
+};
 pub use hier_config_ir::{
     AUTO_AS_PLACEHOLDER, AsExpr, BgpSessionContext, PolicyVendorSemantics, RoutePolicyDirection,
 };

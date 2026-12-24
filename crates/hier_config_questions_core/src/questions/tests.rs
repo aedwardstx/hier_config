@@ -723,3 +723,103 @@ fn filter_questions_hydrate_fqdn_resolutions_and_guard_direct_witness_on_dscp() 
         .expect("search DSCP_ACL dscp=46");
     assert_eq!(sf_dscp46.len(), 1);
 }
+
+#[test]
+fn search_filters_differential_reports_changed_flows_per_direction() {
+    use hier_config_ir::{
+        AclLine, DeviceConfig, IpAccessList, Ipv4Prefix as IrIpv4Prefix, NeutralConfig,
+        ResidualConfig,
+    };
+
+    let host = IrIpv4Prefix::new(Ipv4Addr::new(192, 0, 2, 10), 32).expect("pfx");
+    let make_snap = |deny_host: bool, extra_acl: bool| {
+        let mut cfg = NeutralConfig::new();
+        let sec = cfg.security_mut();
+        let mut lines = Vec::new();
+        if deny_host {
+            let mut deny = AclLine::new(AclAction::Deny);
+            deny.dst_prefix = Some(host);
+            lines.push(deny);
+        }
+        lines.push(AclLine::new(AclAction::Permit));
+        sec.ipv4_acls.insert(
+            "EDGE".to_string(),
+            IpAccessList {
+                name: "EDGE".to_string(),
+                lines,
+            },
+        );
+        sec.ipv4_acls.insert(
+            "SAME".to_string(),
+            IpAccessList {
+                name: "SAME".to_string(),
+                lines: vec![AclLine::new(AclAction::Permit)],
+            },
+        );
+        if extra_acl {
+            sec.ipv4_acls.insert(
+                "NEW".to_string(),
+                IpAccessList {
+                    name: "NEW".to_string(),
+                    lines: vec![],
+                },
+            );
+        }
+        NetworkSnapshot::new().with_device("r1", DeviceConfig::new(cfg, ResidualConfig::default()))
+    };
+    let reference = make_snap(true, false);
+    let candidate = make_snap(false, true);
+
+    // Candidate drops the host deny: only an "increased" row, on EDGE only.
+    let table = SearchFiltersQuestion::new(AclAction::Permit)
+        .execute_differential(&candidate, &reference)
+        .expect("diff");
+    assert_eq!(table.len(), 1);
+    let row = &table.rows()[0];
+    assert_row_cols!(
+        row,
+        "node" => "r1",
+        "filter_name" => "EDGE",
+        "address_family" => "ipv4",
+        "change" => "increased",
+        "candidate_action" => "permit",
+        "reference_action" => "deny",
+    );
+    assert_eq!(
+        row.get("reference_matched_line"),
+        Some(&AnswerValue::UInt(0))
+    );
+
+    // Swapping snapshots flips the direction.
+    let swapped = SearchFiltersQuestion::new(AclAction::Permit)
+        .execute_differential(&reference, &candidate)
+        .expect("swapped");
+    assert_eq!(swapped.len(), 1);
+    assert_row_cols!(&swapped.rows()[0], "change" => "decreased");
+
+    // Header space excluding the changed host yields no difference; IPv6-only
+    // headers skip the IPv4 ACLs entirely.
+    let elsewhere = HeaderConstraint {
+        dst_prefixes: vec![HsIpPrefix::V4(
+            HsIpv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24).expect("pfx"),
+        )],
+        ..HeaderConstraint::default()
+    };
+    for headers in [elsewhere, HeaderConstraint::ipv6()] {
+        assert!(
+            SearchFiltersQuestion::new(AclAction::Permit)
+                .with_headers(headers)
+                .execute_differential(&candidate, &reference)
+                .expect("scoped")
+                .is_empty()
+        );
+    }
+
+    // Nodes absent from the reference are skipped.
+    assert!(
+        SearchFiltersQuestion::new(AclAction::Deny)
+            .execute_differential(&candidate, &NetworkSnapshot::new())
+            .expect("empty ref")
+            .is_empty()
+    );
+}

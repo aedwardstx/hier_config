@@ -5,18 +5,24 @@
 //! parameter apply after the comparison.
 
 use hier_config_dataplane::{FlowDisposition, Trace, TraceHop, TracerouteEngine};
+use hier_config_questions::{
+    CompareFiltersQuestion, ComparePeerGroupPoliciesQuestion, CompareRoutePoliciesQuestion,
+};
 use hier_config_questions_core::answer::{RowMatcher, exclude_rows};
 use hier_config_questions_core::dsl::{flow_to_value, format_start_location, trace_to_value};
 use hier_config_questions_core::{
     AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue,
-    DifferentialReachabilityQuestion, TableDiffOptions, diff_tables, disposition_name,
+    DifferentialReachabilityQuestion, SearchFiltersQuestion, TableDiffOptions, diff_tables,
+    disposition_name,
 };
 use serde_json::Value;
 
 use super::dispatch::dispatch_question;
 use super::params::{
-    bad_req, param_bool, param_int, param_str_list, parse_disposition, parse_flow_from_params,
-    parse_header_constraint, parse_start_location,
+    bad_req, param_bool, param_int, param_str, param_str_list, parse_acl_action,
+    parse_bgp_route_constraints, parse_disposition, parse_flow_from_params,
+    parse_header_constraint, parse_policy_eval_options, parse_route_policy_direction,
+    parse_start_location,
 };
 use super::reachability::{
     collect_dst_node_prefixes, parse_path_constraints_from_params,
@@ -62,6 +68,12 @@ pub fn dispatch_question_differential(
         "traceroute" | "traceroute_question" => {
             differential_traceroute(reference, candidate, params, options.include_unchanged)?
         }
+        "compare_filters"
+        | "compare_route_policies"
+        | "compare_peer_group_policies"
+        | "search_filters" => {
+            differential_symbolic(reference, candidate, question, req_nodes, params)?
+        }
         _ => {
             let reference_table = dispatch_question(reference, question, req_nodes, params)?;
             let candidate_table = dispatch_question(candidate, question, req_nodes, params)?;
@@ -69,6 +81,91 @@ pub fn dispatch_question_differential(
         }
     };
     Ok(exclude_rows(&diff, &exclusions))
+}
+
+/// Answers a symbolic filter/route-policy question across both snapshots.
+///
+/// The candidate snapshot plays the `_A` role and the reference plays `_B`, so
+/// each row is a concrete witness on which the two snapshots disagree. Without
+/// an explicit `_b` name the `_a` name is compared against itself.
+fn differential_symbolic(
+    reference: &LoadedDataset,
+    candidate: &LoadedDataset,
+    question: &str,
+    req_nodes: &[String],
+    params: &Value,
+) -> Result<AnswerTable, ServerError> {
+    let ref_snap = reference.snapshot()?;
+    let cand_snap = candidate.snapshot()?;
+    let nodes = if req_nodes.is_empty() {
+        param_str_list(params, "nodes")
+    } else {
+        req_nodes.to_vec()
+    };
+    let paired = |a: &str, b: &str| {
+        let first = param_str(params, a).unwrap_or("").to_owned();
+        let second = param_str(params, b).map_or_else(|| first.clone(), str::to_owned);
+        (first, second)
+    };
+    let input = parse_bgp_route_constraints(params, "input_constraints");
+    match question {
+        "compare_filters" => {
+            let q = with_opts!(
+                CompareFiltersQuestion::new(),
+                nonempty with_nodes(nodes),
+                nonempty with_filters(param_str_list(params, "filters")),
+                some with_reference_filter(param_str(params, "reference_filter")),
+                some with_max_bdd_nodes(param_int::<usize>(params, "max_bdd_nodes"))
+            );
+            q.execute_differential(&cand_snap, &ref_snap)
+                .map_err(bad_req)
+        }
+        "search_filters" => {
+            let action = parse_acl_action(param_str(params, "action").unwrap_or("permit"))?;
+            let q = with_opts!(
+                SearchFiltersQuestion::new(action).with_headers(parse_header_constraint(params)),
+                nonempty with_nodes(nodes),
+                nonempty with_filters(param_str_list(params, "filters")),
+                some with_max_bdd_nodes(param_int::<usize>(params, "max_bdd_nodes"))
+            );
+            q.execute_differential(&cand_snap, &ref_snap)
+                .map_err(bad_req)
+        }
+        "compare_route_policies" => {
+            let (policy_a, policy_b) = paired("policy_a", "policy_b");
+            let q = with_opts!(
+                CompareRoutePoliciesQuestion::new(policy_a, policy_b),
+                nonempty with_nodes(nodes),
+                some with_input_constraints(input)
+            );
+            Ok(with_policy_eval_options(q, params).execute_differential(&cand_snap, &ref_snap))
+        }
+        _ => {
+            let (group_a, group_b) = paired("peer_group_a", "peer_group_b");
+            let dir = parse_route_policy_direction(param_str(params, "direction").unwrap_or("in"))?;
+            let q = with_opts!(
+                ComparePeerGroupPoliciesQuestion::new(group_a, group_b, dir),
+                nonempty with_nodes(nodes),
+                some with_input_constraints(input),
+                some with_eval_options(parse_policy_eval_options(params, "eval_options"))
+            );
+            Ok(q.execute_differential(&cand_snap, &ref_snap))
+        }
+    }
+}
+
+/// Applies `options_a`/`options_b` (falling back to `eval_options`) when supplied.
+fn with_policy_eval_options(
+    q: CompareRoutePoliciesQuestion,
+    params: &Value,
+) -> CompareRoutePoliciesQuestion {
+    let shared = || parse_policy_eval_options(params, "eval_options");
+    let opts_a = parse_policy_eval_options(params, "options_a").or_else(shared);
+    let opts_b = parse_policy_eval_options(params, "options_b").or_else(shared);
+    if opts_a.is_none() && opts_b.is_none() {
+        return q;
+    }
+    q.with_eval_options(opts_a.unwrap_or_default(), opts_b.unwrap_or_default())
 }
 
 /// Builds a [`DifferentialReachabilityQuestion`] from reachability params.

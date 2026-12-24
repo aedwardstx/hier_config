@@ -740,3 +740,95 @@ fn differential_reachability_and_traceroute_use_bespoke_handlers() {
     .expect("self traceroute");
     assert!(same.is_empty(), "identical traces produce no rows");
 }
+
+fn write_policy_snapshot(dir: &std::path::Path, action: &str) {
+    let cfg_dir = dir.join("configs");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir configs");
+    let cfg = format!(
+        "hostname r1\n!\nip prefix-list CUST seq 5 permit 198.51.100.0/24\n!\nroute-map IMPORT {action} 10\n match ip address prefix-list CUST\n!\nroute-map IMPORT deny 20\n!\nrouter bgp 65001\n neighbor 192.0.2.2 remote-as 65002\n neighbor 192.0.2.2 route-map IMPORT in\n!\n"
+    );
+    std::fs::write(cfg_dir.join("r1.cfg"), cfg).expect("write cfg");
+}
+
+fn load_pair(
+    write: impl Fn(&std::path::Path, bool),
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    crate::datasets::LoadedDataset,
+    crate::datasets::LoadedDataset,
+) {
+    let ref_dir = tempfile::tempdir().expect("tempdir");
+    let cand_dir = tempfile::tempdir().expect("tempdir");
+    write(ref_dir.path(), false);
+    write(cand_dir.path(), true);
+    let reference = load_snapshot_dir("ref", ref_dir.path()).expect("load ref");
+    let candidate = load_snapshot_dir("cand", cand_dir.path()).expect("load cand");
+    (ref_dir, cand_dir, reference, candidate)
+}
+
+#[test]
+fn differential_filter_questions_compare_acls_across_snapshots() {
+    use hier_config_questions_core::TableDiffOptions;
+
+    let (_r, _c, reference, candidate) = load_pair(write_acl_snapshot);
+    let opts = TableDiffOptions::default();
+    let run = |q: &str, params: &Value, other: &crate::datasets::LoadedDataset| {
+        super::dispatch_question_differential(&reference, other, q, &[], params, &opts)
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+    };
+    let none = serde_json::json!({});
+
+    let compare = run("compare_filters", &none, &candidate);
+    assert_eq!(compare.question(), "compare_filters");
+    assert!(!compare.is_empty(), "deny→permit must be a filter change");
+    assert!(run("compare_filters", &none, &reference).is_empty());
+
+    let search = run("search_filters", &none, &candidate);
+    assert_eq!(search.question(), "search_filters");
+    assert!(!search.is_empty());
+    let change = search.rows()[0].get("change").expect("change column");
+    assert_eq!(change, &AnswerValue::String("increased".into()));
+    assert!(run("search_filters", &none, &reference).is_empty());
+
+    let flow = serde_json::json!({"src_ip": "192.0.2.1", "dst_ip": "198.51.100.1"});
+    let test = run("test_filters", &flow, &candidate);
+    assert!(
+        !test.is_empty(),
+        "test_filters goes through the generic diff"
+    );
+    assert!(run("test_filters", &flow, &reference).is_empty());
+}
+
+#[test]
+fn differential_route_policy_questions_compare_across_snapshots() {
+    use hier_config_questions_core::TableDiffOptions;
+
+    let (_r, _c, reference, candidate) = load_pair(|dir, changed| {
+        write_policy_snapshot(dir, if changed { "deny" } else { "permit" });
+    });
+    let opts = TableDiffOptions::default();
+    let run = |q: &str, params: &Value, other: &crate::datasets::LoadedDataset| {
+        super::dispatch_question_differential(&reference, other, q, &[], params, &opts)
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+    };
+
+    let policy = serde_json::json!({"policy_a": "IMPORT"});
+    let diff = run("compare_route_policies", &policy, &candidate);
+    assert_eq!(diff.len(), 1, "one witness for the flipped clause");
+    assert!(run("compare_route_policies", &policy, &reference).is_empty());
+
+    let missing = serde_json::json!({"policy_a": "IMPORT", "policy_b": "ABSENT"});
+    assert!(run("compare_route_policies", &missing, &candidate).is_empty());
+
+    let tested = serde_json::json!({"policies": ["IMPORT"], "prefix": "198.51.100.0/24"});
+    let test = run("test_route_policies", &tested, &candidate);
+    assert!(
+        !test.is_empty(),
+        "test_route_policies goes through the generic diff"
+    );
+    assert!(run("test_route_policies", &tested, &reference).is_empty());
+
+    let group = serde_json::json!({"peer_group_a": "NONE", "direction": "in"});
+    assert!(run("compare_peer_group_policies", &group, &candidate).is_empty());
+}
