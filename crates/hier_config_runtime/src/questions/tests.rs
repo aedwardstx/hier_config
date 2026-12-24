@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use hier_config_dataplane::Dataplane;
 use hier_config_questions::{
@@ -831,4 +832,105 @@ fn differential_route_policy_questions_compare_across_snapshots() {
 
     let group = serde_json::json!({"peer_group_a": "NONE", "direction": "in"});
     assert!(run("compare_peer_group_policies", &group, &candidate).is_empty());
+}
+
+#[test]
+fn forked_dataset_changes_reachability_and_restores_on_refork() {
+    use hier_config_questions_core::TableDiffOptions;
+    use hier_config_topology::{NodeInterface, SnapshotFork};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_acl_snapshot(dir.path(), true);
+    let base = load_snapshot_dir("base", dir.path()).expect("load base");
+    let opts = TableDiffOptions::default();
+    let params = serde_json::json!({
+        "start_node": "r1",
+        "start_interface": "GigabitEthernet0/0",
+        "dst_ip": "10.2.0.10",
+        "dst_ips": "10.2.0.10/32",
+    });
+
+    let down = SnapshotFork {
+        deactivate_interfaces: [NodeInterface::new("r1", "Gi0/1")].into(),
+        ..SnapshotFork::default()
+    };
+    let fork = base.fork("down", &down).expect("fork");
+    assert_eq!(fork.device_names(), vec!["r1".to_string()]);
+    let snap = fork.snapshot().expect("fork snapshot");
+    let iface = snap
+        .device("r1")
+        .and_then(|d| d.neutral.interfaces.get("GigabitEthernet0/1"))
+        .expect("interface kept");
+    assert!(!iface.is_enabled());
+    fork.trim_caches();
+    assert!(Arc::ptr_eq(&snap, &fork.snapshot().expect("survives trim")));
+
+    let reach =
+        super::dispatch_question_differential(&base, &fork, "reachability", &[], &params, &opts)
+            .expect("reachability diff");
+    assert!(
+        !reach.is_empty(),
+        "deactivated egress must change reachability"
+    );
+
+    let restore = SnapshotFork {
+        restore_interfaces: [NodeInterface::new("r1", "GigabitEthernet0/1")].into(),
+        ..SnapshotFork::default()
+    };
+    let restored = fork.fork("restored", &restore).expect("refork");
+    let same = super::dispatch_question_differential(
+        &base,
+        &restored,
+        "reachability",
+        &[],
+        &params,
+        &opts,
+    )
+    .expect("restored diff");
+    assert!(same.is_empty(), "restore must undo the deactivation");
+
+    let gone = SnapshotFork {
+        deactivate_nodes: ["R1".to_string()].into(),
+        ..SnapshotFork::default()
+    };
+    assert_eq!(
+        base.fork("gone", &gone).expect("node fork").device_names(),
+        Vec::<String>::new()
+    );
+    let bad = SnapshotFork {
+        restore_nodes: ["r1".to_string()].into(),
+        ..SnapshotFork::default()
+    };
+    assert!(base.fork("bad", &bad).is_err());
+}
+
+#[test]
+fn forked_dataset_merges_add_files() {
+    use hier_config_topology::SnapshotFork;
+
+    let base_dir = tempfile::tempdir().expect("tempdir");
+    write_acl_snapshot(base_dir.path(), true);
+    let add_dir = tempfile::tempdir().expect("tempdir");
+    let cfg_dir = add_dir.path().join("configs");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir");
+    std::fs::write(
+        cfg_dir.join("r2.cfg"),
+        "hostname r2\n!\ninterface GigabitEthernet0/0\n ip address 10.2.0.2 255.255.255.0\n!\n",
+    )
+    .expect("write");
+    let base = load_snapshot_dir("base", base_dir.path()).expect("load base");
+    let spec = SnapshotFork {
+        add_files: Some(add_dir.path().to_path_buf()),
+        ..SnapshotFork::default()
+    };
+    let fork = base.fork("added", &spec).expect("fork");
+    assert_eq!(
+        fork.device_names(),
+        vec!["r1".to_string(), "r2".to_string()]
+    );
+    let clash = SnapshotFork {
+        add_files: Some(base_dir.path().to_path_buf()),
+        ..SnapshotFork::default()
+    };
+    assert!(base.fork("clash", &clash).is_err());
 }

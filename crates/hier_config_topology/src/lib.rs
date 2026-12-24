@@ -22,6 +22,7 @@
 pub mod acl_intern;
 pub mod advanced;
 pub mod fact_bundle;
+pub mod fork;
 pub mod isp;
 pub mod layer1;
 pub mod layer2;
@@ -43,6 +44,7 @@ pub use fact_bundle::{
     ArpEntry, DeviceFactBundle, EndpointLocation, FactBundleReport, InterfaceOperStatus,
     LldpNeighborEntry, MacTableEntry, OperationalFactBundle, canonicalize_mac_address,
 };
+pub use fork::{ForkDeactivations, SnapshotFork, SnapshotForkError, merge_snapshots};
 pub use hier_config_ir::{
     DEFAULT_ETHERNET_IP_MTU, DEFAULT_GRE_IPV4_MTU, DEFAULT_IPSEC_TUNNEL_MTU, DEFAULT_LOOPBACK_MTU,
     DEFAULT_PROCURVE_JUMBO_MTU, EffectiveMtu, MtuSource, effective_mtu,

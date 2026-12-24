@@ -4,6 +4,8 @@
 //! 3. `testdata/scenarios/native/*.json` declarative JSON scenarios (`scenario:<stem>`)
 //! 4. Generic local config directories and multi-snapshot repository trees (`config_dir` / `repo:<subpath>`)
 
+mod fork;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -277,6 +279,8 @@ pub struct LoadedDataset {
     /// Weak-reference [`Dataplane`] cache so multi-GB dataplanes are freed immediately
     /// once active requests complete.
     dataplane_cache: Arc<RwLock<Weak<Dataplane>>>,
+    /// What-if fork lineage; set only on datasets produced by [`LoadedDataset::fork`].
+    fork: Option<Arc<fork::ForkState>>,
 }
 
 impl LoadedDataset {
@@ -310,6 +314,7 @@ impl LoadedDataset {
             routing_skeleton: Arc::new(RwLock::new(None)),
             snapshot_cache: Arc::new(RwLock::new(None)),
             dataplane_cache: Arc::new(RwLock::new(Weak::new())),
+            fork: None,
         }
     }
 
@@ -1249,6 +1254,9 @@ impl LoadedDataset {
     ///
     /// Returns [`ServerError::Internal`] if hydrating the underlying [`Network`] fails.
     pub fn snapshot(&self) -> Result<Arc<NetworkSnapshot>, ServerError> {
+        if let Some(state) = &self.fork {
+            return Ok(Arc::clone(&state.snapshot));
+        }
         if let Ok(guard) = self.snapshot_cache.read()
             && let Some(snap) = guard.as_ref()
         {
