@@ -4,7 +4,7 @@ use super::{
     FlowDisposition, FlowWitness, HeaderConstraint, HeaderSpace, MAX_TRACEROUTE_HOPS,
     NetworkSnapshot, PathConstraints, QuestionError, SUCCESS_DISPOSITIONS, StartLocation,
     SymbolicReachabilityEngine, Trace, TracerouteEngine, UnknownsLedger, default_start_locations,
-    disposition_name, flow_to_value, format_start_location, trace_hops_to_value,
+    disposition_name, flow_to_value, format_start_location, trace_hops_to_value, trace_to_value,
 };
 
 // ============================================================================
@@ -341,6 +341,14 @@ pub struct DifferentialReachabilityQuestion {
     pub max_hops: Option<usize>,
     /// Optional BDD node budget override.
     pub max_bdd_nodes: Option<usize>,
+    /// When `true`, skips ACL/firewall filters in both snapshots (Batfish `ignoreFilters`).
+    pub ignore_filters: bool,
+    /// Required/forbidden transit-node constraints applied to both snapshots.
+    pub path_constraints: PathConstraints,
+    /// When `true`, searches packets outside `headers` (Batfish `invertSearch`).
+    pub invert_search: bool,
+    /// Caps the traces reported per snapshot and witness flow (Batfish `maxTraces`).
+    pub max_traces: Option<usize>,
 }
 
 impl Default for DifferentialReachabilityQuestion {
@@ -351,6 +359,10 @@ impl Default for DifferentialReachabilityQuestion {
             target_dispositions: SUCCESS_DISPOSITIONS.to_vec(),
             max_hops: None,
             max_bdd_nodes: None,
+            ignore_filters: false,
+            path_constraints: PathConstraints::default(),
+            invert_search: false,
+            max_traces: None,
         }
     }
 }
@@ -362,9 +374,14 @@ impl_question_builders!(DifferentialReachabilityQuestion {
     set target_dispositions: Vec<FlowDisposition> => with_target_dispositions,
     const_some max_hops: usize => with_max_hops,
     const_some max_bdd_nodes: usize => with_max_bdd_nodes,
+    const_set ignore_filters: bool => with_ignore_filters,
+    set path_constraints: PathConstraints => with_path_constraints,
+    const_set invert_search: bool => with_invert_search,
+    const_some max_traces: usize => with_max_traces,
 });
 
 impl DifferentialReachabilityQuestion {
+    /// Compares reachability between two parsed snapshots.
     ///
     /// # Errors
     /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
@@ -409,6 +426,8 @@ impl DifferentialReachabilityQuestion {
         let columns = answer_columns! {
             "start_location": Str, "change": Str, "reference_disposition": Str,
             "candidate_disposition": Str, "witness_flow": Obj,
+            "reference_traces": List, "reference_trace_count": Int,
+            "candidate_traces": List, "candidate_trace_count": Int,
         };
 
         if starts.is_empty() {
@@ -417,10 +436,16 @@ impl DifferentialReachabilityQuestion {
             return Ok(AnswerTable::new("differential_reachability", columns));
         }
 
-        let ref_trace = TracerouteEngine::new(reference).with_max_hops(max_hops);
-        let cand_trace = TracerouteEngine::new(candidate).with_max_hops(max_hops);
+        let ref_trace = TracerouteEngine::new(reference)
+            .with_max_hops(max_hops)
+            .with_ignore_filters(self.ignore_filters);
+        let cand_trace = TracerouteEngine::new(candidate)
+            .with_max_hops(max_hops)
+            .with_ignore_filters(self.ignore_filters);
+        let max_traces = self.max_traces;
 
-        if FactoredReachabilityEngine::is_eligible(reference)
+        if self.uses_default_search()
+            && FactoredReachabilityEngine::is_eligible(reference)
             && FactoredReachabilityEngine::is_eligible(candidate)
             && let Some(rows) = self.try_execute_factored(
                 reference,
@@ -437,11 +462,19 @@ impl DifferentialReachabilityQuestion {
         let ref_seed = (starts.len() > 1)
             .then(|| reference.symbolic_bdd_seed(max_bdd_nodes).ok())
             .flatten();
-        let mut ref_sym = SymbolicReachabilityEngine::new(reference).with_max_hops(max_hops);
+        let mut ref_sym = SymbolicReachabilityEngine::new(reference)
+            .with_max_hops(max_hops)
+            .with_ignore_filters(self.ignore_filters);
         if let Some(seed) = &ref_seed {
             ref_sym = ref_sym.with_bdd_seed(seed);
         }
-        let cand_sym = SymbolicReachabilityEngine::new(candidate).with_max_hops(max_hops);
+        let mut cand_sym = SymbolicReachabilityEngine::new(candidate)
+            .with_max_hops(max_hops)
+            .with_ignore_filters(self.ignore_filters);
+        if !self.path_constraints.is_empty() {
+            ref_sym = ref_sym.with_path_constraints(&self.path_constraints);
+            cand_sym = cand_sym.with_path_constraints(&self.path_constraints);
+        }
 
         let eval_chunk = |chunk: &[StartLocation]| -> Result<Vec<AnswerRow>, QuestionError> {
             let mut arena = match &ref_seed {
@@ -450,7 +483,10 @@ impl DifferentialReachabilityQuestion {
                 }
                 None => BddArena::with_max_nodes(max_bdd_nodes),
             };
-            let header_bdd = self.headers.encode(&mut arena)?;
+            let mut header_bdd = self.headers.encode(&mut arena)?;
+            if self.invert_search {
+                header_bdd = arena.not(header_bdd)?;
+            }
             let ref_results = ref_sym.reachability_many(&mut arena, chunk, header_bdd)?;
             let cand_results = cand_sym.reachability_many(&mut arena, chunk, header_bdd)?;
 
@@ -479,8 +515,8 @@ impl DifferentialReachabilityQuestion {
                             change,
                             witness,
                             start,
-                            &ref_trace,
-                            &cand_trace,
+                            (&ref_trace, &cand_trace),
+                            max_traces,
                         ));
                     }
                 }
@@ -498,6 +534,10 @@ impl DifferentialReachabilityQuestion {
         })?;
 
         Ok(AnswerTable::new("differential_reachability", columns).with_rows(rows))
+    }
+
+    fn uses_default_search(&self) -> bool {
+        !self.ignore_filters && !self.invert_search && self.path_constraints.is_empty()
     }
 
     fn try_execute_factored(
@@ -575,8 +615,8 @@ impl DifferentialReachabilityQuestion {
                         change,
                         witness,
                         start,
-                        ref_trace,
-                        cand_trace,
+                        (ref_trace, cand_trace),
+                        self.max_traces,
                     ));
                 }
             }
@@ -590,21 +630,29 @@ fn build_diff_row(
     change: &str,
     witness: FlowWitness,
     start: &StartLocation,
-    ref_trace: &TracerouteEngine<'_>,
-    cand_trace: &TracerouteEngine<'_>,
+    (ref_trace, cand_trace): (&TracerouteEngine<'_>, &TracerouteEngine<'_>),
+    max_traces: Option<usize>,
 ) -> AnswerRow {
-    let ref_disp = ref_trace
-        .trace_witness(start, witness)
-        .first()
-        .map(|t| disposition_name(t.disposition));
-    let cand_disp = cand_trace
-        .trace_witness(start, witness)
-        .first()
-        .map(|t| disposition_name(t.disposition));
+    let ref_traces = ref_trace.trace_witness(start, witness);
+    let cand_traces = cand_trace.trace_witness(start, witness);
+    let traces_value = |traces: &[Trace]| {
+        AnswerValue::List(
+            traces
+                .iter()
+                .take(max_traces.unwrap_or(usize::MAX))
+                .map(trace_to_value)
+                .collect(),
+        )
+    };
 
     answer_row! {
         "start_location" => start_label, "change" => change,
-        "reference_disposition" => ref_disp, "candidate_disposition" => cand_disp,
+        "reference_disposition" => ref_traces.first().map(|t| disposition_name(t.disposition)),
+        "candidate_disposition" => cand_traces.first().map(|t| disposition_name(t.disposition)),
         "witness_flow" => flow_to_value(witness.flow),
+        "reference_traces" => traces_value(&ref_traces),
+        "reference_trace_count" => i64::try_from(ref_traces.len()).unwrap_or(i64::MAX),
+        "candidate_traces" => traces_value(&cand_traces),
+        "candidate_trace_count" => i64::try_from(cand_traces.len()).unwrap_or(i64::MAX),
     }
 }

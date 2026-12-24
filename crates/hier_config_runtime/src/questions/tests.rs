@@ -652,3 +652,91 @@ fn differential_dispatch_reports_changed_rows_and_applies_exclusions() {
     let bad = serde_json::json!({"exclusions": "nope"});
     assert!(super::parse_exclusions(&bad).is_err());
 }
+
+fn write_acl_snapshot(dir: &std::path::Path, permit: bool) {
+    let cfg_dir = dir.join("configs");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir configs");
+    let action = if permit { "permit" } else { "deny" };
+    let cfg = format!(
+        "hostname r1\n!\ninterface GigabitEthernet0/0\n ip address 10.1.0.1 255.255.255.0\n ip access-group EDGE in\n!\ninterface GigabitEthernet0/1\n ip address 10.2.0.1 255.255.255.0\n!\nip access-list extended EDGE\n {action} ip any any\n!\n"
+    );
+    std::fs::write(cfg_dir.join("r1.cfg"), cfg).expect("write cfg");
+}
+
+#[test]
+fn differential_reachability_and_traceroute_use_bespoke_handlers() {
+    use hier_config_questions_core::TableDiffOptions;
+
+    let ref_dir = tempfile::tempdir().expect("tempdir");
+    let cand_dir = tempfile::tempdir().expect("tempdir");
+    write_acl_snapshot(ref_dir.path(), false);
+    write_acl_snapshot(cand_dir.path(), true);
+    let reference = load_snapshot_dir("ref", ref_dir.path()).expect("load ref");
+    let candidate = load_snapshot_dir("cand", cand_dir.path()).expect("load cand");
+    let opts = TableDiffOptions::default();
+    let params = serde_json::json!({
+        "start_node": "r1",
+        "start_interface": "GigabitEthernet0/0",
+        "dst_ip": "10.2.0.10",
+        "dst_ips": "10.2.0.10/32",
+    });
+
+    let reach = super::dispatch_question_differential(
+        &reference,
+        &candidate,
+        "reachability",
+        &[],
+        &params,
+        &opts,
+    )
+    .expect("reachability diff");
+    assert_eq!(reach.question(), "differential_reachability");
+    assert!(reach.columns().iter().any(|c| c.name == "candidate_traces"));
+    assert!(!reach.is_empty(), "ACL change must change reachability");
+
+    let unfiltered = serde_json::json!({
+        "start_node": "r1",
+        "start_interface": "GigabitEthernet0/0",
+        "dst_ips": "10.2.0.10/32",
+        "ignore_filters": true,
+    });
+    let none = super::dispatch_question_differential(
+        &reference,
+        &candidate,
+        "reachability",
+        &[],
+        &unfiltered,
+        &opts,
+    )
+    .expect("ignore filters diff");
+    assert!(
+        none.is_empty(),
+        "ignoring filters removes the only difference"
+    );
+
+    let trace = super::dispatch_question_differential(
+        &reference,
+        &candidate,
+        "traceroute",
+        &[],
+        &params,
+        &opts,
+    )
+    .expect("traceroute diff");
+    assert_eq!(trace.question(), "differential_traceroute");
+    assert_eq!(trace.len(), 1);
+    let row = &trace.rows()[0];
+    assert!(row.get("first_divergence_hop").is_some());
+    assert!(row.get("reference_traces").is_some());
+
+    let same = super::dispatch_question_differential(
+        &reference,
+        &reference,
+        "traceroute",
+        &[],
+        &params,
+        &opts,
+    )
+    .expect("self traceroute");
+    assert!(same.is_empty(), "identical traces produce no rows");
+}

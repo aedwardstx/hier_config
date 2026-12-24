@@ -562,6 +562,49 @@ fn differential_reachability_replays_dscp_ttl_packet_meta_witness() {
         "change" => "increased",
         "reference_disposition" => "denied_in",
         "candidate_disposition" => "delivered_to_subnet",
+        "reference_trace_count" => 1_i64,
+        "candidate_trace_count" => 1_i64,
+    );
+    assert!(
+        matches!(row.get("candidate_traces"), Some(AnswerValue::List(t)) if t.len() == 1),
+        "candidate traces must be reported"
+    );
+
+    let dst_only = HeaderConstraint {
+        dst_prefixes: vec![HsIpPrefix::V4(
+            HsIpv4Prefix::new(Ipv4Addr::new(10, 2, 0, 10), 32).expect("pfx"),
+        )],
+        ..HeaderConstraint::default()
+    };
+    let base = DifferentialReachabilityQuestion::new()
+        .with_start_location(StartLocation::interface("r1", "GigabitEthernet0/0"))
+        .with_headers(dst_only);
+    let unfiltered = base
+        .clone()
+        .with_ignore_filters(true)
+        .execute(&ref_dp, &cand_dp)
+        .expect("ignore filters");
+    assert!(unfiltered.is_empty(), "filters are the only difference");
+
+    let inverted = base
+        .clone()
+        .with_invert_search(true)
+        .execute(&ref_dp, &cand_dp)
+        .expect("invert");
+    assert!(
+        inverted.rows().iter().all(|r| r.get("change") != Some(&AnswerValue::from("increased"))
+            || !matches!(r.get("witness_flow"), Some(AnswerValue::Map(m)) if m.get("dst_ip") == Some(&AnswerValue::from("10.2.0.10")))),
+        "inverted search must not return the excluded destination"
+    );
+
+    let capped = base
+        .with_max_traces(0)
+        .execute(&ref_dp, &cand_dp)
+        .expect("capped");
+    assert!(
+        capped.rows().iter().all(
+            |r| matches!(r.get("candidate_traces"), Some(AnswerValue::List(t)) if t.is_empty())
+        )
     );
 }
 

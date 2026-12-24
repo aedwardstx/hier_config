@@ -51,7 +51,7 @@ use crate::answer::{
 use crate::dsl::{
     SUCCESS_DISPOSITIONS, acl_action_name, decode_compact_next_hop, flow_to_value,
     format_start_location, matches_filter as matches_filter_list, route_protocol_name, str_list,
-    structure_kind_name, trace_hops_to_value,
+    structure_kind_name, trace_hops_to_value, trace_to_value,
 };
 use crate::unknowns::{EpistemicVerdict, UnknownsLedger, epistemic_verdict_for_traces};
 
