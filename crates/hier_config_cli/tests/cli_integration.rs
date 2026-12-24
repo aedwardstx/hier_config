@@ -1086,3 +1086,216 @@ fn index_build_verify_inspect_and_demand_driven_cli_stats() {
         stderr_str(&stale)
     );
 }
+
+#[test]
+fn query_differential_fork_and_count_assertions() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ref_dir = tmp.path().join("ref");
+    let cand_dir = tmp.path().join("cand");
+    write_two_router_snapshot(&ref_dir);
+    write_two_router_snapshot(&cand_dir);
+
+    // Add a new static route in candidate so differential `routes` detects a diff.
+    let cand_r1 = cand_dir.join("configs/r1.cfg");
+    let mut r1_text = fs::read_to_string(&cand_r1).expect("read r1");
+    r1_text.push_str("ip route 203.0.113.0 255.255.255.0 10.1.12.2\n");
+    fs::write(&cand_r1, r1_text).expect("write cand r1");
+
+    let ref_s = ref_dir.to_str().unwrap();
+    let cand_s = cand_dir.to_str().unwrap();
+
+    // Identical reference vs reference -> exit 0, zero diff rows.
+    let same = run_cli(&[
+        "query",
+        "routes",
+        "-s",
+        ref_s,
+        "--reference",
+        ref_s,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(same.status.code(), Some(0), "stderr: {}", stderr_str(&same));
+    let same_json: Value = serde_json::from_str(&stdout_str(&same)).expect("same json");
+    assert_eq!(same_json["rows"].as_array().expect("rows").len(), 0);
+
+    // Candidate vs reference -> exit 2 on detected diff.
+    let diff = run_cli(&[
+        "query",
+        "routes",
+        "-s",
+        cand_s,
+        "--reference",
+        ref_s,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(diff.status.code(), Some(2), "stderr: {}", stderr_str(&diff));
+    let diff_json: Value = serde_json::from_str(&stdout_str(&diff)).expect("diff json");
+    assert_eq!(diff_json["rows"].as_array().expect("rows").len(), 1);
+
+    // --exclude-one-table-keys filters out the added route -> exit 0.
+    let excl = run_cli(&[
+        "query",
+        "routes",
+        "-s",
+        cand_s,
+        "--reference",
+        ref_s,
+        "--exclude-one-table-keys",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(excl.status.code(), Some(0), "stderr: {}", stderr_str(&excl));
+
+    // --fork inline JSON (deactivate r2) -> exit 2 on diff.
+    let forked = run_cli(&[
+        "query",
+        "node_properties",
+        "-s",
+        ref_s,
+        "--fork",
+        r#"{"deactivate_nodes":["r2"]}"#,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(
+        forked.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr_str(&forked)
+    );
+
+    // --assert-num-results 2 matches two routers (exit 0); --assert-zero-results fails (exit 2).
+    let num_ok = run_cli(&[
+        "query",
+        "node_properties",
+        "-s",
+        ref_s,
+        "--assert-num-results",
+        "2",
+    ]);
+    assert_eq!(
+        num_ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&num_ok)
+    );
+    let zero_fail = run_cli(&[
+        "query",
+        "node_properties",
+        "-s",
+        ref_s,
+        "--assert-zero-results",
+    ]);
+    assert_eq!(zero_fail.status.code(), Some(2));
+}
+
+#[test]
+fn audit_differential_and_soft_severity_outputs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ref_dir = tmp.path().join("ref");
+    let cand_dir = tmp.path().join("cand");
+    write_two_router_snapshot(&ref_dir);
+    write_two_router_snapshot(&cand_dir);
+
+    let cand_r1 = cand_dir.join("configs/r1.cfg");
+    let mut r1_text = fs::read_to_string(&cand_r1).expect("read r1");
+    r1_text.push_str("ip route 203.0.113.0 255.255.255.0 10.1.12.2\n");
+    fs::write(&cand_r1, r1_text).expect("write cand r1");
+
+    // Soft-severity failing assertion -> exit 0, JUnit has no <failure>, SARIF has warning.
+    let soft_policy = tmp.path().join("soft_policy.json");
+    fs::write(
+        &soft_policy,
+        r#"{
+  "assertions": [
+    {
+      "name": "soft-missing-route",
+      "severity": "soft",
+      "category": "routing",
+      "type": "has_route",
+      "node": "r1",
+      "vrf": null,
+      "prefix": "203.0.113.0/24"
+    }
+  ]
+}"#,
+    )
+    .expect("write soft policy");
+
+    // Differential RouteStability policy (max_changes: 0).
+    let diff_policy = tmp.path().join("diff_policy.json");
+    fs::write(
+        &diff_policy,
+        r#"{
+  "assertions": [
+    {
+      "name": "zero-route-churn",
+      "type": "route_stability",
+      "nodes": ["r1"],
+      "vrfs": [],
+      "max_changes": 0
+    }
+  ]
+}"#,
+    )
+    .expect("write diff policy");
+
+    let ref_s = ref_dir.to_str().unwrap();
+    let cand_s = cand_dir.to_str().unwrap();
+    let soft_s = soft_policy.to_str().unwrap();
+    let diff_s = diff_policy.to_str().unwrap();
+
+    let soft_sarif = run_cli(&[
+        "audit", "-s", ref_s, "--policy", soft_s, "--output", "sarif",
+    ]);
+    assert_eq!(
+        soft_sarif.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&soft_sarif)
+    );
+    let sarif_json: Value = serde_json::from_str(&stdout_str(&soft_sarif)).expect("sarif json");
+    assert_eq!(sarif_json["runs"][0]["results"][0]["level"], "warning");
+
+    let soft_junit = run_cli(&[
+        "audit", "-s", ref_s, "--policy", soft_s, "--output", "junit",
+    ]);
+    assert_eq!(soft_junit.status.code(), Some(0));
+    let junit_xml = stdout_str(&soft_junit);
+    assert!(!junit_xml.contains("<failure"));
+    assert!(junit_xml.contains("WARN (soft)"));
+
+    let diff_pass = run_cli(&[
+        "audit",
+        "-s",
+        ref_s,
+        "--reference",
+        ref_s,
+        "--policy",
+        diff_s,
+    ]);
+    assert_eq!(
+        diff_pass.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&diff_pass)
+    );
+
+    let diff_fail = run_cli(&[
+        "audit",
+        "-s",
+        cand_s,
+        "--reference",
+        ref_s,
+        "--policy",
+        diff_s,
+    ]);
+    assert_eq!(
+        diff_fail.status.code(),
+        Some(2),
+        "stderr: {}",
+        stderr_str(&diff_fail)
+    );
+}

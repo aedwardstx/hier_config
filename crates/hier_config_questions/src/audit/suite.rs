@@ -260,6 +260,160 @@ impl NetworkAuditSuite {
         )
     }
 
+    /// Asserts that zero duplicate OSPF or BGP router IDs exist across distinct devices.
+    #[must_use]
+    pub fn assert_no_duplicate_router_ids(
+        self,
+        name: impl Into<String>,
+        nodes: Vec<String>,
+    ) -> Self {
+        self.with_assertion(name, NetworkAssertion::NoDuplicateRouterIds { nodes })
+    }
+
+    /// Asserts that zero unreachable or shadowed filter lines exist in matching filters.
+    #[must_use]
+    pub fn assert_filter_has_no_unreachable_lines(
+        self,
+        name: impl Into<String>,
+        filters: Vec<String>,
+        nodes: Vec<String>,
+    ) -> Self {
+        self.with_assertion(
+            name,
+            NetworkAssertion::FilterHasNoUnreachableLines { filters, nodes },
+        )
+    }
+
+    /// Asserts that `node` has at least one RIB route for `prefix`.
+    #[must_use]
+    pub fn assert_has_route(
+        self,
+        name: impl Into<String>,
+        node: impl Into<String>,
+        vrf: Option<String>,
+        prefix: IpPrefix,
+    ) -> Self {
+        self.with_assertion(
+            name,
+            NetworkAssertion::HasRoute {
+                node: node.into(),
+                vrf,
+                prefix,
+            },
+        )
+    }
+
+    /// Asserts that `node` has zero RIB routes for `prefix`.
+    #[must_use]
+    pub fn assert_has_no_route(
+        self,
+        name: impl Into<String>,
+        node: impl Into<String>,
+        vrf: Option<String>,
+        prefix: IpPrefix,
+    ) -> Self {
+        self.with_assertion(
+            name,
+            NetworkAssertion::HasNoRoute {
+                node: node.into(),
+                vrf,
+                prefix,
+            },
+        )
+    }
+
+    /// Asserts that zero firewall zone policies permit traffic from `src_zone` to `dst_zone`.
+    #[must_use]
+    pub fn assert_zone_segmentation(
+        self,
+        name: impl Into<String>,
+        src_zone: impl Into<String>,
+        dst_zone: impl Into<String>,
+        nodes: Vec<String>,
+    ) -> Self {
+        self.with_assertion(
+            name,
+            NetworkAssertion::ZoneSegmentation {
+                src_zone: src_zone.into(),
+                dst_zone: dst_zone.into(),
+                nodes,
+            },
+        )
+    }
+
+    /// Differential audit asserting that none of `protected_flows` become newly reachable.
+    #[must_use]
+    pub fn assert_no_new_exposure(
+        self,
+        name: impl Into<String>,
+        protected_flows: Vec<(EndpointSelector, EndpointSelector, Option<HeaderConstraint>)>,
+    ) -> Self {
+        self.with_assertion(name, NetworkAssertion::NoNewExposure { protected_flows })
+    }
+
+    /// Differential audit asserting that route table churn does not exceed `max_changes`.
+    #[must_use]
+    pub fn assert_route_stability(
+        self,
+        name: impl Into<String>,
+        nodes: Vec<String>,
+        vrfs: Vec<String>,
+        max_changes: Option<usize>,
+    ) -> Self {
+        self.with_assertion(
+            name,
+            NetworkAssertion::RouteStability {
+                nodes,
+                vrfs,
+                max_changes,
+            },
+        )
+    }
+
+    /// Asserts that all VRRP/HSRP groups have consistent virtual IPs and a single active gateway.
+    #[must_use]
+    pub fn assert_fhrp_consistency(self, name: impl Into<String>, nodes: Vec<String>) -> Self {
+        self.with_assertion(name, NetworkAssertion::FhrpConsistency { nodes })
+    }
+
+    /// Asserts that management-plane hardening baseline checks pass.
+    #[must_use]
+    pub fn assert_management_baseline(
+        self,
+        name: impl Into<String>,
+        nodes: Vec<String>,
+        required_checks: Vec<String>,
+    ) -> Self {
+        self.with_assertion(
+            name,
+            NetworkAssertion::ManagementBaseline {
+                nodes,
+                required_checks,
+            },
+        )
+    }
+
+    /// Asserts that Layer 3 link endpoints agree on MTU and optionally meet `min_mtu`.
+    #[must_use]
+    pub fn assert_mtu_consistency(
+        self,
+        name: impl Into<String>,
+        nodes: Vec<String>,
+        min_mtu: Option<u32>,
+    ) -> Self {
+        self.with_assertion(name, NetworkAssertion::MtuConsistency { nodes, min_mtu })
+    }
+
+    /// Asserts N-1 topology resilience with zero single-point-of-failure links or nodes.
+    #[must_use]
+    pub fn assert_n_minus_one_resilience(
+        self,
+        name: impl Into<String>,
+        nodes: Vec<String>,
+    ) -> Self {
+        self.with_assertion(name, NetworkAssertion::NMinusOneResilience { nodes })
+    }
+
     /// Asserts that zero matching resiliency issues or recovery-SLO violations exist.
     #[must_use]
     pub fn assert_zero_resiliency_issues(
@@ -574,6 +728,38 @@ impl NetworkAuditSuite {
                 peer_node,
                 leaked_prefix,
             } => eval_route_leak_contained(name, peer_node, *leaked_prefix, snapshot, dataplane),
+            NetworkAssertion::NoDuplicateRouterIds { nodes } => {
+                eval_no_duplicate_router_ids(name, nodes, snapshot)
+                    .with_epistemic_verdict(query_index.verdict_for_snapshot())
+            }
+            NetworkAssertion::FilterHasNoUnreachableLines { filters, nodes } => {
+                eval_filter_has_no_unreachable_lines(name, filters, nodes, snapshot)
+                    .with_epistemic_verdict(query_index.verdict_for_snapshot())
+            }
+            NetworkAssertion::HasRoute { node, vrf, prefix } => {
+                eval_has_route(name, node, vrf.as_deref(), *prefix, true, dataplane)
+            }
+            NetworkAssertion::HasNoRoute { node, vrf, prefix } => {
+                eval_has_route(name, node, vrf.as_deref(), *prefix, false, dataplane)
+            }
+            NetworkAssertion::ZoneSegmentation {
+                src_zone,
+                dst_zone,
+                nodes,
+            } => eval_zone_segmentation(name, src_zone, dst_zone, nodes, snapshot),
+            NetworkAssertion::FhrpConsistency { nodes } => {
+                eval_fhrp_consistency(name, nodes, dataplane)
+            }
+            NetworkAssertion::ManagementBaseline {
+                nodes,
+                required_checks,
+            } => eval_management_baseline(name, nodes, required_checks, snapshot),
+            NetworkAssertion::MtuConsistency { nodes, min_mtu } => {
+                eval_mtu_consistency(name, nodes, *min_mtu, snapshot, dataplane)
+            }
+            NetworkAssertion::NMinusOneResilience { nodes } => {
+                eval_n_minus_one_resilience(name, nodes, dataplane)
+            }
             other => {
                 let local_failover = std::sync::OnceLock::new();
                 self.evaluate_single_with_failover(
@@ -629,6 +815,14 @@ impl NetworkAuditSuite {
             NetworkAssertion::NoConnectivityRegression { protected_flows } => {
                 self.eval_no_regression(name, protected_flows, dataplane, dataplane, query_index)
             }
+            NetworkAssertion::NoNewExposure { protected_flows } => {
+                self.eval_no_new_exposure(name, protected_flows, dataplane, dataplane, query_index)
+            }
+            NetworkAssertion::RouteStability {
+                nodes,
+                vrfs,
+                max_changes,
+            } => eval_route_stability(name, nodes, vrfs, *max_changes, dataplane, dataplane),
             other => {
                 let local_failover = std::sync::OnceLock::new();
                 self.evaluate_single_with_failover(
@@ -658,6 +852,58 @@ impl NetworkAuditSuite {
             reference_dp,
             candidate_dp,
             query_index,
+        );
+        self.finalize_finding_indexed(
+            entry,
+            raw,
+            candidate_dp.snapshot(),
+            candidate_dp,
+            query_index,
+            None,
+        )
+    }
+
+    pub(crate) fn eval_no_new_exposure_indexed(
+        &self,
+        entry: &NamedAssertion,
+        protected_flows: &[(EndpointSelector, EndpointSelector, Option<HeaderConstraint>)],
+        reference_dp: &Dataplane,
+        candidate_dp: &Dataplane,
+        query_index: &SnapshotQueryIndex,
+    ) -> AuditFinding {
+        let raw = self.eval_no_new_exposure(
+            &entry.name,
+            protected_flows,
+            reference_dp,
+            candidate_dp,
+            query_index,
+        );
+        self.finalize_finding_indexed(
+            entry,
+            raw,
+            candidate_dp.snapshot(),
+            candidate_dp,
+            query_index,
+            None,
+        )
+    }
+
+    pub(crate) fn eval_route_stability_indexed(
+        &self,
+        entry: &NamedAssertion,
+        scope: (&[String], &[String], Option<usize>),
+        reference_dp: &Dataplane,
+        candidate_dp: &Dataplane,
+        query_index: &SnapshotQueryIndex,
+    ) -> AuditFinding {
+        let (nodes, vrfs, max_changes) = scope;
+        let raw = eval_route_stability(
+            &entry.name,
+            nodes,
+            vrfs,
+            max_changes,
+            reference_dp,
+            candidate_dp,
         );
         self.finalize_finding_indexed(
             entry,
@@ -844,7 +1090,7 @@ impl NetworkAuditSuite {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_can_reach(
+    pub(super) fn eval_can_reach(
         &self,
         name: &str,
         src: &EndpointSelector,

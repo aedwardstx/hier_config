@@ -806,7 +806,9 @@ impl<'a> AssertionExecutionPlan<'a> {
                 }
                 NetworkAssertion::BidirectionalReachability { .. }
                 | NetworkAssertion::WaypointRequired { .. }
-                | NetworkAssertion::NoConnectivityRegression { .. } => {
+                | NetworkAssertion::NoConnectivityRegression { .. }
+                | NetworkAssertion::NoNewExposure { .. }
+                | NetworkAssertion::RouteStability { .. } => {
                     reachability_buckets += 1;
                     work_items.push(PlannedWorkItem::StandaloneSymbolic(idx));
                 }
@@ -1050,6 +1052,26 @@ impl<'a> AssertionExecutionPlan<'a> {
                             query_index,
                         )
                     }
+                    NetworkAssertion::NoNewExposure { protected_flows } => {
+                        self.suite.eval_no_new_exposure_indexed(
+                            entry,
+                            protected_flows,
+                            reference_dp,
+                            candidate_dp,
+                            query_index,
+                        )
+                    }
+                    NetworkAssertion::RouteStability {
+                        nodes,
+                        vrfs,
+                        max_changes,
+                    } => self.suite.eval_route_stability_indexed(
+                        entry,
+                        (nodes, vrfs, *max_changes),
+                        reference_dp,
+                        candidate_dp,
+                        query_index,
+                    ),
                     _ => self.suite.evaluate_standalone_symbolic(
                         entry,
                         cand_snap,

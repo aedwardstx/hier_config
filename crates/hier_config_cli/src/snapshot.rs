@@ -1,12 +1,14 @@
 //! Unified snapshot loader supporting snapshot directories (`configs/`),
 //! flat config directories, and declarative scenario JSON files.
 
+use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
 use hier_config_runtime::datasets::{
     LoadedDataset, load_config_dir, load_scenario_file, load_snapshot_dir,
 };
+use hier_config_topology::SnapshotFork;
 
 use crate::error::{CliError, CliResult};
 
@@ -93,6 +95,21 @@ pub fn load_dataset(path: &Path, eager: bool, stats: bool) -> CliResult<LoadedDa
     }
 
     Ok(dataset)
+}
+
+/// Parses a [`SnapshotFork`] from either an inline JSON object (`{...}`) or a JSON file path.
+///
+/// # Errors
+/// Returns [`CliError`] if the file cannot be read or JSON parsing fails.
+pub fn load_fork_spec(spec: &str) -> CliResult<SnapshotFork> {
+    let trimmed = spec.trim();
+    let raw = if trimmed.starts_with('{') {
+        trimmed.to_string()
+    } else {
+        fs::read_to_string(trimmed)?
+    };
+    let parsed: SnapshotFork = serde_json::from_str(&raw)?;
+    Ok(parsed)
 }
 
 /// Emits unified hydration telemetry (`devices`, `hydrated`, `skipped`, `elapsed_ms`)

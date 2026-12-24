@@ -14,7 +14,7 @@ use serde_json::json;
 
 use crate::error::{CliError, CliResult};
 use crate::output::{OutputFormat, render_answer_table, render_audit_report};
-use crate::snapshot::{emit_stats, load_dataset};
+use crate::snapshot::{emit_stats, load_dataset, load_fork_spec};
 
 /// Arguments for `audit`.
 #[derive(Debug, Clone, Args)]
@@ -22,6 +22,12 @@ pub struct AuditArgs {
     /// Snapshot directory or scenario JSON file.
     #[arg(short = 's', long = "snapshot")]
     pub snapshot: PathBuf,
+    /// Optional reference (baseline) snapshot for differential audit assertions.
+    #[arg(long = "reference")]
+    pub reference: Option<PathBuf>,
+    /// What-if `SnapshotFork` JSON file path or inline JSON (`{...}`).
+    #[arg(long = "fork")]
+    pub fork: Option<String>,
     /// Path to `NetworkAuditSuite` JSON policy file.
     #[arg(long = "policy")]
     pub policy: PathBuf,
@@ -74,19 +80,48 @@ pub struct TopologyArgs {
 /// assertion fails, or `3` if `--require-proven` is violated.
 pub fn run_audit(args: &AuditArgs) -> CliResult<()> {
     let start = Instant::now();
-    let dataset = load_dataset(&args.snapshot, args.eager, false)?;
     let policy_raw = fs::read_to_string(&args.policy)?;
     let suite: NetworkAuditSuite = serde_json::from_str(&policy_raw)?;
 
-    let report = if args.eager {
-        let snapshot = dataset.snapshot()?;
-        let dataplane = dataset.dataplane()?;
-        suite.evaluate(&snapshot, &dataplane)
+    let (report, stats_ds) = if args.reference.is_some() || args.fork.is_some() {
+        let (baseline_ds, proposed_ds) = match (&args.reference, &args.fork) {
+            (Some(ref_path), Some(fork_spec)) => {
+                let baseline_ds = load_dataset(ref_path, args.eager, false)?;
+                let base_cand = load_dataset(&args.snapshot, args.eager, false)?;
+                let spec = load_fork_spec(fork_spec)?;
+                let proposed_ds = base_cand.fork("fork", &spec)?;
+                (baseline_ds, proposed_ds)
+            }
+            (Some(ref_path), None) => {
+                let baseline_ds = load_dataset(ref_path, args.eager, false)?;
+                let proposed_ds = load_dataset(&args.snapshot, args.eager, false)?;
+                (baseline_ds, proposed_ds)
+            }
+            (None, Some(fork_spec)) => {
+                let baseline_ds = load_dataset(&args.snapshot, args.eager, false)?;
+                let spec = load_fork_spec(fork_spec)?;
+                let proposed_ds = baseline_ds.fork("fork", &spec)?;
+                (baseline_ds, proposed_ds)
+            }
+            (None, None) => unreachable!(),
+        };
+        let ref_dp = baseline_ds.dataplane()?;
+        let cand_dp = proposed_ds.dataplane()?;
+        let report = suite.evaluate_differential(&ref_dp, &cand_dp);
+        (report, proposed_ds)
     } else {
-        dataset.network.audit(&suite)?
+        let dataset = load_dataset(&args.snapshot, args.eager, false)?;
+        let report = if args.eager {
+            let snapshot = dataset.snapshot()?;
+            let dataplane = dataset.dataplane()?;
+            suite.evaluate(&snapshot, &dataplane)
+        } else {
+            dataset.network.audit(&suite)?
+        };
+        (report, dataset)
     };
     if args.stats {
-        emit_stats(&dataset, start);
+        emit_stats(&stats_ds, start);
     }
 
     let snapshot_id = args

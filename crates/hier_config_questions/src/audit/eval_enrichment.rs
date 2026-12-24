@@ -138,8 +138,19 @@ pub(super) fn enrich_audit_finding_indexed(
             scoped_devices.extend(waypoints.iter().cloned());
         }
         NetworkAssertion::ZeroResiliencyIssues { nodes, .. }
-        | NetworkAssertion::ZeroControlPlaneSecurityIssues { nodes, .. } => {
+        | NetworkAssertion::ZeroControlPlaneSecurityIssues { nodes, .. }
+        | NetworkAssertion::NoDuplicateRouterIds { nodes }
+        | NetworkAssertion::FilterHasNoUnreachableLines { nodes, .. }
+        | NetworkAssertion::ZoneSegmentation { nodes, .. }
+        | NetworkAssertion::RouteStability { nodes, .. }
+        | NetworkAssertion::FhrpConsistency { nodes }
+        | NetworkAssertion::ManagementBaseline { nodes, .. }
+        | NetworkAssertion::MtuConsistency { nodes, .. }
+        | NetworkAssertion::NMinusOneResilience { nodes } => {
             scoped_devices.extend(nodes.iter().cloned());
+        }
+        NetworkAssertion::HasRoute { node, .. } | NetworkAssertion::HasNoRoute { node, .. } => {
+            scoped_devices.insert(node.clone());
         }
         NetworkAssertion::RouteLeakContained { peer_node, .. } => {
             scoped_devices.insert(peer_node.clone());
@@ -147,7 +158,8 @@ pub(super) fn enrich_audit_finding_indexed(
         NetworkAssertion::NoForwardingLoops
         | NetworkAssertion::NoShadowedAcls
         | NetworkAssertion::ZeroUndefinedReferences
-        | NetworkAssertion::NoConnectivityRegression { .. } => {}
+        | NetworkAssertion::NoConnectivityRegression { .. }
+        | NetworkAssertion::NoNewExposure { .. } => {}
     }
 
     let scoped_verdict = if scoped_devices.is_empty() {

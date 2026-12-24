@@ -368,11 +368,109 @@ pub enum NetworkAssertion {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         leaked_prefix: Option<IpPrefix>,
     },
+    /// Asserts that zero duplicate OSPF or BGP router IDs exist across distinct devices
+    /// in the same VRF (pybatfish `assert_no_duplicate_router_ids`).
+    NoDuplicateRouterIds {
+        /// Optional device scope (empty checks all devices).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        nodes: Vec<String>,
+    },
+    /// Asserts that zero unreachable or shadowed ACL lines exist in matching filters
+    /// (pybatfish `assert_filter_has_no_unreachable_lines`).
+    FilterHasNoUnreachableLines {
+        /// Optional filter name filter (empty checks all filters).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        filters: Vec<String>,
+        /// Optional device scope (empty checks all devices).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        nodes: Vec<String>,
+    },
+    /// Asserts that `node` has at least one RIB route for `prefix` (pybatfish `assert_has_route`).
+    HasRoute {
+        /// Target device name.
+        node: String,
+        /// Optional VRF name (`None` matches any VRF).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vrf: Option<String>,
+        /// Required destination prefix.
+        prefix: IpPrefix,
+    },
+    /// Asserts that `node` has zero RIB routes for `prefix` (pybatfish `assert_has_no_route`).
+    HasNoRoute {
+        /// Target device name.
+        node: String,
+        /// Optional VRF name (`None` matches any VRF).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vrf: Option<String>,
+        /// Forbidden destination prefix.
+        prefix: IpPrefix,
+    },
+    /// Asserts that zero firewall zone policies permit traffic from `src_zone` to `dst_zone`.
+    ZoneSegmentation {
+        /// Source security zone name.
+        src_zone: String,
+        /// Destination security zone name.
+        dst_zone: String,
+        /// Optional device scope (empty checks all firewalls).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        nodes: Vec<String>,
+    },
+    /// Differential audit asserting that none of `protected_flows` become newly reachable
+    /// in the candidate snapshot compared to the reference snapshot.
+    NoNewExposure {
+        /// Monitored `(src, dst, headers)` flows that must not gain new reachability.
+        protected_flows: Vec<(EndpointSelector, EndpointSelector, Option<HeaderConstraint>)>,
+    },
+    /// Differential audit asserting that route table churn between reference and candidate
+    /// does not exceed `max_changes` (defaults to `0`).
+    RouteStability {
+        /// Optional device scope (empty checks all devices).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        nodes: Vec<String>,
+        /// Optional VRF scope (empty checks all VRFs).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        vrfs: Vec<String>,
+        /// Maximum allowed added/removed/changed routes (default `0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_changes: Option<usize>,
+    },
+    /// Asserts that all VRRP/HSRP groups have consistent virtual IPs and a single active gateway.
+    FhrpConsistency {
+        /// Optional device scope (empty checks all devices).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        nodes: Vec<String>,
+    },
+    /// Asserts that management-plane hardening checks (`SSHv2`, VTY ACLs, no Telnet/HTTP) pass.
+    ManagementBaseline {
+        /// Optional device scope (empty checks all devices).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        nodes: Vec<String>,
+        /// Optional subset of `ManagementPostureQuestion` check names (empty enforces all).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        required_checks: Vec<String>,
+    },
+    /// Asserts that Layer 3 link endpoints agree on MTU and optionally meet a `min_mtu` floor.
+    MtuConsistency {
+        /// Optional device scope (empty checks all devices).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        nodes: Vec<String>,
+        /// Optional minimum MTU floor in bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_mtu: Option<u32>,
+    },
+    /// Asserts N-1 topology resilience with zero single-point-of-failure links or nodes.
+    NMinusOneResilience {
+        /// Optional device scope (empty checks all devices).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        nodes: Vec<String>,
+    },
 }
 
 impl NetworkAssertion {
     /// Returns canonical `(category, severity, default_tags)` metadata inferred
     /// when omitted on a [`NamedAssertion`].
+    // Exhaustive metadata lookup table over all NetworkAssertion variants.
+    #[allow(clippy::too_many_lines)]
     pub const fn default_metadata(&self) -> (&'static str, &'static str, &'static [&'static str]) {
         match self {
             Self::NetworkCanReach { .. } => {
@@ -381,12 +479,17 @@ impl NetworkAssertion {
             Self::BidirectionalReachability { .. } => {
                 ("reachability", "high", &["enterprise", "firewall_acl_nat"])
             }
-            Self::NetworkCannotReach { .. } | Self::WaypointRequired { .. } => (
+            Self::NetworkCannotReach { .. }
+            | Self::WaypointRequired { .. }
+            | Self::ZoneSegmentation { .. }
+            | Self::NoNewExposure { .. } => (
                 "security",
                 "critical",
                 &["enterprise", "zero_trust", "firewall_acl_nat"],
             ),
-            Self::NoShadowedAcls => ("security", "medium", &["enterprise", "firewall_acl_nat"]),
+            Self::NoShadowedAcls | Self::FilterHasNoUnreachableLines { .. } => {
+                ("security", "medium", &["enterprise", "firewall_acl_nat"])
+            }
             Self::ZeroControlPlaneSecurityIssues { .. } => (
                 "security",
                 "high",
@@ -435,7 +538,7 @@ impl NetworkAssertion {
                 "critical",
                 &["service_provider", "route_leak_rpki", "bgp_peering"],
             ),
-            Self::NoConnectivityRegression { .. } => (
+            Self::NoConnectivityRegression { .. } | Self::NMinusOneResilience { .. } => (
                 "resiliency",
                 "critical",
                 &["enterprise", "spof_blast_radius"],
@@ -457,6 +560,21 @@ impl NetworkAssertion {
             }
             Self::ZeroUndefinedReferences => {
                 ("hygiene", "high", &["enterprise", "config_epistemic"])
+            }
+            Self::NoDuplicateRouterIds { .. } => (
+                "routing",
+                "high",
+                &["enterprise", "igp_convergence", "bgp_peering"],
+            ),
+            Self::HasRoute { .. } | Self::HasNoRoute { .. } | Self::RouteStability { .. } => {
+                ("routing", "high", &["enterprise", "route_policy"])
+            }
+            Self::FhrpConsistency { .. } => ("resiliency", "high", &["enterprise", "ha_mlag_fhrp"]),
+            Self::ManagementBaseline { .. } => {
+                ("security", "high", &["enterprise", "management_plane"])
+            }
+            Self::MtuConsistency { .. } => {
+                ("hygiene", "medium", &["enterprise", "igp_convergence"])
             }
         }
     }
@@ -677,6 +795,15 @@ impl AuditFinding {
         self
     }
 
+    /// Returns `true` when this finding's severity is soft/warn-only (`"soft"` or `"warn"`).
+    ///
+    /// Soft failures are recorded in [`AuditReport::soft_failed_count`] and emitted as
+    /// warnings without causing [`AuditReport::all_passed`] to fail.
+    #[must_use]
+    pub fn is_soft(&self) -> bool {
+        self.severity.eq_ignore_ascii_case("soft") || self.severity.eq_ignore_ascii_case("warn")
+    }
+
     /// Serializes this finding to pretty-printed JSON.
     ///
     /// # Errors
@@ -688,7 +815,13 @@ impl AuditFinding {
 
 impl fmt::Display for AuditFinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let status = if self.passed { "PASS" } else { "FAIL" };
+        let status = if self.passed {
+            "PASS"
+        } else if self.is_soft() {
+            "WARN"
+        } else {
+            "FAIL"
+        };
         write!(f, "[{status}] {}: {}", self.name, self.summary)?;
         if let Some(flow) = self.witness_flow {
             write!(
@@ -707,12 +840,21 @@ impl fmt::Display for AuditFinding {
 pub struct AuditReport {
     /// Count of passing assertions.
     pub passed_count: usize,
-    /// Count of failing assertions.
+    /// Count of hard failing assertions (excludes soft/warn-only findings).
     pub failed_count: usize,
+    /// Count of failed assertions marked with soft/warn-only severity.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub soft_failed_count: usize,
     /// Worst-case epistemic confidence verdict across all findings in this report.
     pub epistemic_verdict: EpistemicVerdict,
     /// Ordered per-assertion findings.
     pub findings: Vec<AuditFinding>,
+}
+
+// Required by serde `skip_serializing_if`, which passes `&T`.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 impl AuditReport {
@@ -722,7 +864,8 @@ impl AuditReport {
 
     pub(super) fn from_findings(findings: Vec<AuditFinding>) -> Self {
         let passed_count = findings.iter().filter(|f| f.passed).count();
-        let failed_count = findings.len() - passed_count;
+        let soft_failed_count = findings.iter().filter(|f| !f.passed && f.is_soft()).count();
+        let failed_count = findings.len() - passed_count - soft_failed_count;
         let epistemic_verdict = findings
             .iter()
             .map(|f| f.epistemic_verdict)
@@ -731,6 +874,7 @@ impl AuditReport {
         Self {
             passed_count,
             failed_count,
+            soft_failed_count,
             epistemic_verdict,
             findings,
         }
@@ -772,11 +916,14 @@ impl fmt::Display for AuditReport {
 }
 
 mod eval_enrichment;
+mod eval_extended;
 mod eval_reachability;
 mod suite;
 
 #[allow(clippy::wildcard_imports)]
 use eval_enrichment::*;
+#[allow(clippy::wildcard_imports)]
+use eval_extended::*;
 #[allow(clippy::wildcard_imports)]
 use eval_reachability::*;
 pub use suite::NetworkAuditSuite;

@@ -23,10 +23,14 @@ pub fn audit_report_to_sarif(snapshot_id: &str, report: &AuditReport) -> Value {
         }));
 
         if !finding.passed {
-            let level = match finding.epistemic_verdict {
-                hier_config_questions_core::EpistemicVerdict::Unverifiable => "warning",
-                hier_config_questions_core::EpistemicVerdict::Proven
-                | hier_config_questions_core::EpistemicVerdict::Conditional => "error",
+            let level = if finding.is_soft() {
+                "warning"
+            } else {
+                match finding.epistemic_verdict {
+                    hier_config_questions_core::EpistemicVerdict::Unverifiable => "warning",
+                    hier_config_questions_core::EpistemicVerdict::Proven
+                    | hier_config_questions_core::EpistemicVerdict::Conditional => "error",
+                }
             };
             results.push(json!({
                 "ruleId": rule_id,

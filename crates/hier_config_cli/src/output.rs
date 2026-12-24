@@ -153,6 +153,7 @@ pub fn audit_report_to_table(report: &AuditReport) -> AnswerTable {
     let columns = vec![
         AnswerColumn::new("name", AnswerColumnType::String),
         AnswerColumn::new("passed", AnswerColumnType::Boolean),
+        AnswerColumn::new("severity", AnswerColumnType::String),
         AnswerColumn::new("epistemic_verdict", AnswerColumnType::String),
         AnswerColumn::new("summary", AnswerColumnType::String),
     ];
@@ -161,6 +162,7 @@ pub fn audit_report_to_table(report: &AuditReport) -> AnswerTable {
         let mut row = AnswerRow::new();
         row.insert("name", AnswerValue::String(finding.name.clone()));
         row.insert("passed", AnswerValue::Bool(finding.passed));
+        row.insert("severity", AnswerValue::String(finding.severity.clone()));
         row.insert(
             "epistemic_verdict",
             AnswerValue::String(format!("{:?}", finding.epistemic_verdict)),
@@ -406,6 +408,13 @@ fn render_audit_junit(report: &AuditReport, snapshot_id: &str) -> String {
                 out,
                 r#"  <testcase name="{}" classname="hier_config.audit"/>"#,
                 xml_escape(&finding.name)
+            );
+        } else if finding.is_soft() {
+            let _ = writeln!(
+                out,
+                r#"  <testcase name="{}" classname="hier_config.audit"><system-out>WARN (soft): {}</system-out></testcase>"#,
+                xml_escape(&finding.name),
+                xml_escape(&finding.summary)
             );
         } else {
             let _ = writeln!(
