@@ -1614,12 +1614,18 @@ tr.drill-row:hover {
   text-align: left;
   display: flex;
   flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
   gap: 4px;
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
   padding: 9px 11px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-2);
   color: var(--text);
+  white-space: normal;
   cursor: pointer;
   transition:
     border-color 140ms ease,
@@ -1629,6 +1635,7 @@ tr.drill-row:hover {
 .nq-chip:hover {
   border-color: var(--accent);
   background: rgba(56, 189, 248, 0.08);
+  color: var(--text);
 }
 .nq-chip.active {
   border-color: var(--accent);
@@ -1639,6 +1646,7 @@ tr.drill-row:hover {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
 }
 .nq-chip-cat {
@@ -1648,10 +1656,13 @@ tr.drill-row:hover {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text);
+  overflow-wrap: anywhere;
 }
 .nq-chip-path {
   font-size: 11px;
   color: var(--muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
   word-break: break-all;
 }
 /* Reachability Studio Composer, Hop Diff Ledger & Root-Cause Assertion Cards */
